@@ -756,7 +756,13 @@ module.exports = class StatusThemeSwitcher {
             })
             .finally(() => {
                 // A stop/restart may already have reset or reused the flag.
-                if (generation === this.syncGeneration) this.statusOnlyInProgress = false;
+                if (generation === this.syncGeneration) {
+                    this.statusOnlyInProgress = false;
+                    // Apply a newer queued status immediately instead of
+                    // waiting for the next heartbeat.
+                    this.drainStatusOnly();
+                    this.drainStatusRequest();
+                }
             });
     }
 

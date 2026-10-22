@@ -682,6 +682,30 @@ test("a manual status click during a running sync is applied afterward", async (
     assert.equal(f.plugin.pendingStatusRequest, null);
 });
 
+test("a newer status-only choice wins over an older in-flight write", async () => {
+    let releaseFirst;
+    const f = fixture({ patch: req => {
+        if (req.url === "/users/@me/settings" && !releaseFirst) {
+            return new Promise(resolve => {
+                releaseFirst = () => resolve({ status: 200, ok: true, body: {} });
+            });
+        }
+        return { status: 200, ok: true, body: {} };
+    } });
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.applyStatusOnly("idle");
+    await settle();
+    assert.equal(typeof releaseFirst, "function");
+    f.plugin.applyStatusOnly("online");
+    assert.equal(f.plugin.pendingStatusOnly, "online");
+    releaseFirst();
+    await settle();
+    await settle();
+    assert.equal(f.plugin.desiredStatus, "online");
+    assert.equal(f.requests.at(-1).body.status, "online");
+    assert.equal(f.plugin.pendingStatusOnly, null);
+});
+
 test("a failed cooldown dialog falls back to applying the status now", async () => {
     const f = fixture();
     f.plugin.serverCooldownUntil = Date.now() + 60_000;
