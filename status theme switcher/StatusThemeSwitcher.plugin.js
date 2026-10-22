@@ -2,13 +2,13 @@
  * @name StatusThemeSwitcher
  * @author vw
  * @description Switch your display name, avatar, and status with saved presence profiles.
- * @version 1.9.3
+ * @version 1.9.4
  */
 
 module.exports = class StatusThemeSwitcher {
     constructor() {
         this.pluginName = "StatusThemeSwitcher";
-        this.pluginVersion = "1.9.3";
+        this.pluginVersion = "1.9.4";
         this.statusGuardUnpatch = null;
         this.scheduledStatus = null;
         this.pendingStatusRequest = null;
@@ -38,6 +38,7 @@ module.exports = class StatusThemeSwitcher {
         this.lastAppliedAvatar = null;
         this.lastHandledStatus = null;
         this.lastObservedStatus = null;
+        this.statusEchoGuard = null;
         this.heartbeatInterval = null;
 
         // Custom AFK Activity tracking
@@ -104,6 +105,7 @@ module.exports = class StatusThemeSwitcher {
         this.activeSyncStatus = null;
         this.pendingStatusRequest = null;
         this.scheduledStatus = null;
+        this.statusEchoGuard = null;
         this.lastHandledStatus = null;
         this.pendingAutoSync = null;
         this.pendingStatusOnly = null;
@@ -137,6 +139,7 @@ module.exports = class StatusThemeSwitcher {
         this.pendingStatusRequest = null;
         this.pendingStatusOnly = null;
         this.statusOnlyInProgress = false;
+        this.statusEchoGuard = null;
         this.closeCooldownDialog();
         this.statusGuardUnpatch?.();
         this.statusGuardUnpatch = null;
@@ -407,6 +410,7 @@ module.exports = class StatusThemeSwitcher {
                 this.pendingAutoSync = null;
                 this.pendingStatusOnly = null;
                 this.desiredStatus = target;
+                this.armStatusEchoGuard(target, before);
                 this.debugLog("Invisible allowed immediately");
                 return callOriginal(nextArgs);
             }
@@ -424,15 +428,17 @@ module.exports = class StatusThemeSwitcher {
                     this.showStatusCooldown(target);
                     return Promise.resolve();
                 }
-                // The newest explicit choice wins, but only once the new
-                // choice has been accepted (here: blocked with an escape
-                // hatch). Clear stale queued work so it cannot overwrite it.
+                // The newest explicit choice wins. Apply the status now; only
+                // the name/avatar profile has to wait for Discord's limit.
                 this.cancelScheduledStatus();
                 this.pendingStatusRequest = null;
                 this.pendingStatusOnly = null;
                 this.pendingAutoSync = null;
-                this.desiredStatus = this.getCurrentStatus();
-                this.debugLog("Status change blocked", { status: target, cooldownSeconds: seconds });
+                this.desiredStatus = target;
+                this.debugLog("Status change applied; profile on cooldown", {
+                    status: target, cooldownSeconds: seconds
+                });
+                this.applyStatusOnly(target);
                 this.showStatusCooldown(target);
                 return Promise.resolve();
             }
@@ -467,6 +473,7 @@ module.exports = class StatusThemeSwitcher {
                 request.presenceApplied = true;
                 return result;
             };
+            this.armStatusEchoGuard(target, before);
             this.drainStatusRequest();
             return Promise.resolve();
         } catch (error) {
@@ -556,8 +563,12 @@ module.exports = class StatusThemeSwitcher {
         if (this.stopped || this.syncInProgress || this.statusOnlyInProgress || !this.scheduledStatus) return;
         const pending = this.scheduledStatus;
         const current = this.getCurrentStatus();
-        // Cancel only when both values are known and genuinely differ.
-        if (pending.fromStatus && current && current !== pending.fromStatus) {
+        // Cancel only when a genuinely different status replaced the queued
+        // one. The queued target itself may arrive after the schedule was
+        // created (the status can be applied ahead of the profile), and that
+        // confirmation must not cancel its own profile catch-up.
+        if (pending.fromStatus && current && current !== pending.fromStatus
+            && current !== pending.status) {
             this.cancelScheduledStatus();
             return;
         }
@@ -569,6 +580,7 @@ module.exports = class StatusThemeSwitcher {
         }
         this.scheduledStatus = null;
         this.desiredStatus = pending.status;
+        this.armStatusEchoGuard(pending.status, pending.fromStatus);
         // Explicitly scheduled by the user, so this also works in manual mode.
         void this.executeFullSync(pending.status, { changePresence: true, scheduled: true });
     }
@@ -620,7 +632,7 @@ module.exports = class StatusThemeSwitcher {
         dialog.innerHTML = `
             <style>dialog.sts-cooldown::backdrop { background:rgba(0,0,0,.7); }</style>
             <button type="button" aria-label="Close" style="position:absolute; top:10px; right:12px; border:0; background:none; color:#b5bac1; font-size:22px; cursor:pointer;">×</button>
-            <h2 id="sts-cooldown-title" style="font-size:20px; margin:0 24px 12px 0;">Status on cooldown</h2>
+            <h2 id="sts-cooldown-title" style="font-size:20px; margin:0 24px 12px 0;">Profile on cooldown</h2>
             <p style="color:#b5bac1; margin:0 0 20px;" aria-live="polite"></p>
             <div style="display:flex; gap:8px;">
                 <button type="button" data-action="close" style="${buttonStyle} background:#4e5058;">Close</button>
@@ -644,8 +656,8 @@ module.exports = class StatusThemeSwitcher {
             // Keep the copy short and rounded; the button carries the exact time.
             const minutes = Math.max(1, Math.round(seconds / 60));
             message.textContent = seconds > 0
-                ? `Discord is limiting profile changes. Try again in about ${minutes} minute${minutes === 1 ? "" : "s"}.`
-                : `Ready to switch to ${names[target]}.`;
+                ? `Your status is applied. Discord is limiting name/avatar changes, so the profile will catch up in about ${minutes} minute${minutes === 1 ? "" : "s"}.`
+                : `Profile ready to sync to ${names[target]}.`;
             schedule.textContent = seconds > 0
                 ? `Change in ${formatCountdown(seconds)}`
                 : "Change now";
@@ -689,6 +701,9 @@ module.exports = class StatusThemeSwitcher {
 
     applyStatusOnly(status) {
         if (this.stopped || !this.normalizeStatus(status)) return;
+        // This is the user's newest explicit choice. Record it before any await
+        // so an older in-flight response cannot overwrite it.
+        this.desiredStatus = status;
         if (this.syncInProgress || this.statusOnlyInProgress) {
             // Never drop an explicit choice because a sync happens to be running.
             this.pendingStatusOnly = status;
@@ -701,15 +716,30 @@ module.exports = class StatusThemeSwitcher {
             return;
         }
         const generation = this.syncGeneration;
+        const baseStatus = this.getCurrentStatus() || this.lastObservedStatus || null;
         this.statusOnlyInProgress = true;
+        this.armStatusEchoGuard(status, baseStatus);
         this.debugLog("Status-only bypass requested", { status });
         // Status-only changes go directly to the settings endpoint without
         // touching the profile (name/avatar). Discord allows status updates
-        // even while name/avatar remains rate-limited.
-        void this.apiRequest(HTTP, "patch", "/users/@me/settings", { status }, ++this.syncSequence)
+        // even while name/avatar remains rate-limited. Keep the per-status
+        // custom text in sync at the same time.
+        const body = { status };
+        const profile = this.settings.profiles?.[status];
+        if (this.settings.syncStatusMessage && profile) {
+            const text = profile.statusText?.trim();
+            body.custom_status = text
+                ? { text, emoji_name: null, emoji_id: null, expires_at: null }
+                : null;
+        }
+        void this.apiRequest(HTTP, "patch", "/users/@me/settings", body, ++this.syncSequence)
             .then(() => {
                 if (this.stopped || generation !== this.syncGeneration) return;
-                this.desiredStatus = status;
+                if (this.desiredStatus !== status) {
+                    // A newer status was chosen while this write was in flight.
+                    this.debugLog("Status-only superseded", { status, desired: this.desiredStatus });
+                    return;
+                }
                 // The profile for this status is still pending, so keep the
                 // "handled" marker clear until the name/avatar catch up.
                 this.lastHandledStatus = null;
@@ -720,7 +750,9 @@ module.exports = class StatusThemeSwitcher {
             .catch(error => {
                 if (this.stopped || generation !== this.syncGeneration) return;
                 this.debugLog("Status-only bypass failed", this.getErrorDiagnostics(error));
-                this.toast(`Status change failed: ${this.describeSyncError(error)}`, { type: "error" });
+                if (this.desiredStatus === status) {
+                    this.toast(`Status change failed: ${this.describeSyncError(error)}`, { type: "error" });
+                }
             })
             .finally(() => {
                 // A stop/restart may already have reset or reused the flag.
@@ -902,11 +934,54 @@ module.exports = class StatusThemeSwitcher {
         }
     }
 
+    /**
+     * Discord can briefly echo the previous presence while a manual status
+     * write is still being saved. Protect the explicit choice for a few
+     * seconds so a stale echo cannot queue an automatic sync back to the old
+     * profile (which is what made the status flip from green back to red).
+     */
+    armStatusEchoGuard(target, baseStatus) {
+        if (!this.normalizeStatus(target)) return;
+        const base = this.normalizeStatus(baseStatus) || this.getCurrentStatus() || this.lastObservedStatus || null;
+        this.statusEchoGuard = {
+            status: target,
+            baseStatus: base && base !== target ? base : null,
+            until: Date.now() + 12_000
+        };
+        this.debugLog("Status echo guard armed", {
+            status: target,
+            baseStatus: this.statusEchoGuard.baseStatus,
+            seconds: Math.ceil((this.statusEchoGuard.until - Date.now()) / 1000)
+        });
+    }
+
     onDetectedStatusEvent(detectedStatus, reasonLabel, options = {}) {
         if (this.stopped) return;
         const statusKey = this.normalizeStatus(detectedStatus);
         if (!statusKey) return;
-        if (this.scheduledStatus && statusKey !== this.scheduledStatus.fromStatus) this.cancelScheduledStatus();
+        const echo = this.statusEchoGuard;
+        if (echo) {
+            if (Date.now() >= echo.until) {
+                this.statusEchoGuard = null;
+            } else if (statusKey === echo.status) {
+                // Discord confirmed the requested status; stop protecting it.
+                this.statusEchoGuard = null;
+                this.debugLog("Status echo confirmed", { status: statusKey });
+            } else if (echo.baseStatus && statusKey === echo.baseStatus) {
+                this.debugLog("Stale status echo ignored", {
+                    observed: statusKey,
+                    target: echo.status,
+                    remainingMs: echo.until - Date.now()
+                });
+                return;
+            } else {
+                // A third status appeared: this is a real external change, not
+                // an echo of the status we just replaced.
+                this.statusEchoGuard = null;
+            }
+        }
+        if (this.scheduledStatus && statusKey !== this.scheduledStatus.fromStatus
+            && statusKey !== this.scheduledStatus.status) this.cancelScheduledStatus();
         const pending = this.pendingStatusRequest;
         if (pending && !options.force && statusKey !== pending.status) {
             // The presence store still reports the previous status while a
@@ -1057,8 +1132,18 @@ module.exports = class StatusThemeSwitcher {
                 : 0;
             if (cooldown) {
                 this.debugLog("Sync blocked", { sync, cooldownSeconds: cooldown });
-                if (automatic) this.deferAutoSync(targetStatus, changePresence, cooldown);
-                else this.showStatusCooldown(targetStatus);
+                if (automatic) {
+                    this.deferAutoSync(targetStatus, changePresence, cooldown);
+                } else if (options.userRequested) {
+                    // A cooldown appearing between the guard check and the sync
+                    // must not leave the status unchanged. Queue the status-only
+                    // write; the sync finally drains it immediately.
+                    this.desiredStatus = targetStatus;
+                    this.pendingStatusOnly = targetStatus;
+                    this.showStatusCooldown(targetStatus);
+                } else {
+                    this.showStatusCooldown(targetStatus);
+                }
                 return false;
             }
             this.setSyncBusy(true);
@@ -1144,7 +1229,10 @@ module.exports = class StatusThemeSwitcher {
             stage = "status";
             const text = profile.statusText?.trim();
             const settingsBody = {};
-            if (changePresence) settingsBody.status = targetStatus;
+            // Manual changes repeat the presence here so the server value is
+            // authoritative even if Discord's deferred status-section save is
+            // still catching up after the profile write.
+            if (changePresence || options.userRequested) settingsBody.status = targetStatus;
             if (this.settings.syncStatusMessage) {
                 settingsBody.custom_status = text
                     ? { text, emoji_name: null, emoji_id: null, expires_at: null }
@@ -1230,7 +1318,14 @@ module.exports = class StatusThemeSwitcher {
                 return false;
             }
             if (options.userRequested && this.desiredStatus === targetStatus && limited) {
-                this.desiredStatus = this.getCurrentStatus();
+                // The profile hit Discord's name/avatar limit. Never drop the
+                // user's status choice: queue the status-only write so it is
+                // applied as soon as this sync unwinds, and let the profile
+                // catch up when Discord allows it.
+                this.desiredStatus = targetStatus;
+                this.pendingStatusOnly = targetStatus;
+                this.lastHandledStatus = null;
+                this.debugLog("Profile limited; status fallback queued", { sync, status: targetStatus });
                 this.showStatusCooldown(targetStatus);
                 return false;
             }
@@ -1272,6 +1367,10 @@ module.exports = class StatusThemeSwitcher {
                 this.syncInProgress = false;
                 this.activeSyncStatus = null;
                 this.setSyncBusy(false);
+                // A status-only fallback/choice queued during the sync must
+                // not wait for the next heartbeat.
+                this.drainStatusOnly();
+                this.drainStatusRequest();
             }
         }
     }

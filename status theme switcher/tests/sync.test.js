@@ -43,8 +43,8 @@ function fixture({ responseFormat = "object", get, patch } = {}) {
     return { plugin, account, requests, logs, toasts, prompts, setPresence: value => { presence = value; } };
 }
 
-function statusAction(f) {
-    const section = { status: { value: "online" }, showCurrentGame: true };
+function statusAction(f, initialStatus = "online") {
+    const section = { status: { value: initialStatus }, showCurrentGame: true };
     const settings = { getCurrentValue: () => ({ status: section }) };
     let writes = 0;
     const original = (category, updater) => {
@@ -59,18 +59,24 @@ function statusAction(f) {
     return { section, update, settings, original, get writes() { return writes; } };
 }
 
-test("status action is blocked before local/server writes during cooldown", async () => {
+test("a known cooldown applies the status now and opens the profile popup", async () => {
     const f = fixture();
     const action = statusAction(f);
     f.plugin.serverCooldownUntil = Date.now() + 60_000;
     let popup;
     f.plugin.showStatusCooldown = target => { popup = target; };
     await action.update("idle");
-    assert.equal(action.writes, 0);
+    await settle();
+    assert.equal(action.writes, 0, "the native updater is still suppressed");
     assert.equal(action.section.status.value, "online");
-    assert.equal(f.requests.length, 0);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].url, "/users/@me/settings");
+    assert.equal(f.requests[0].body.status, "idle");
+    assert.equal(f.requests[0].body.custom_status.text, "idle text");
     assert.equal(popup, "idle");
-    assert.equal(f.plugin.scheduledStatus, null, "a blocked click must not automatically schedule");
+    assert.equal(f.plugin.scheduledStatus, null);
+    assert.equal(f.plugin.desiredStatus, "idle");
+    assert.equal(f.plugin.pendingAutoSync?.status, "idle");
     f.plugin.closeCooldownDialog();
     f.plugin.drainScheduledStatus();
     assert.equal(action.writes, 0);
@@ -159,8 +165,11 @@ test("a presence change from another device cancels a scheduled status", () => {
     assert.equal(f.requests.length, 0);
 });
 
-test("try first: a server rate limit keeps the native status unchanged and opens the popup", async () => {
-    const f = fixture({ patch: () => { throw { status: 429, body: { retry_after: 90 } }; } });
+test("try first: a server rate limit falls back to the status now and opens the popup", async () => {
+    const f = fixture({ patch: req => {
+        if (req.url === "/users/@me") throw { status: 429, body: { retry_after: 90 } };
+        return { status: 200, ok: true, body: { ...req.body } };
+    } });
     const action = statusAction(f);
     let popup;
     f.plugin.showStatusCooldown = target => { popup = target; };
@@ -168,16 +177,23 @@ test("try first: a server rate limit keeps the native status unchanged and opens
     f.plugin.avatarHistory = Array(10).fill(Date.now());
     await action.update("idle");
     await settle();
-    assert.equal(f.requests.length, 2, "account check and one attempted profile change");
+    assert.equal(f.requests.length, 3, "account check, failed profile change, then status-only");
     assert.equal(action.writes, 0);
     assert.equal(action.section.status.value, "online");
+    assert.equal(f.requests.at(-1).url, "/users/@me/settings");
+    assert.equal(f.requests.at(-1).body.status, "idle");
+    assert.equal(f.requests.at(-1).body.custom_status.text, "idle text");
     assert.equal(popup, "idle");
     assert.equal(f.plugin.scheduledStatus, null);
-    assert.equal(f.plugin.pendingAutoSync, null);
+    assert.equal(f.plugin.pendingAutoSync?.status, "idle");
     assert(f.plugin.getSyncCooldownSeconds() >= 89);
     assert.equal(f.plugin.serverCooldownEstimated, false);
     await action.update("dnd");
-    assert.equal(f.requests.length, 2, "known cooldown must not send another attempt");
+    await settle();
+    assert.equal(f.requests.length, 4, "the known cooldown needs no profile attempt");
+    assert.equal(f.requests.at(-1).body.status, "dnd");
+    assert.equal(f.requests.at(-1).body.custom_status.text, "dnd text");
+    assert.equal(popup, "dnd");
 });
 
 test("a profile validation error still applies the requested status", async () => {
@@ -277,7 +293,10 @@ test("Change status only now applies the status and syncs the profile after the 
     f.plugin.serverCooldownUntil = Date.now() + 60_000;
     await f.plugin.applyStatusOnly("idle");
     await settle();
-    assert.deepEqual(f.requests.at(-1).body, { status: "idle" });
+    assert.deepEqual(f.requests.at(-1).body, {
+        status: "idle",
+        custom_status: { text: "idle text", emoji_name: null, emoji_id: null, expires_at: null }
+    });
     assert.equal(f.plugin.desiredStatus, "idle");
     assert.equal(f.plugin.pendingAutoSync.status, "idle");
     assert.equal(f.plugin.lastHandledStatus, null, "the profile is still pending");
@@ -302,7 +321,10 @@ test("status-only changes in manual mode prompt for the profile later", async ()
     f.plugin.serverCooldownUntil = Date.now() + 60_000;
     await f.plugin.applyStatusOnly("dnd");
     await settle();
-    assert.deepEqual(f.requests.at(-1).body, { status: "dnd" });
+    assert.deepEqual(f.requests.at(-1).body, {
+        status: "dnd",
+        custom_status: { text: "dnd text", emoji_name: null, emoji_id: null, expires_at: null }
+    });
     assert.equal(f.plugin.pendingAutoSync, null);
     assert.equal(f.prompts.at(-1)[0], "dnd");
 });
@@ -598,6 +620,23 @@ test("clicking an already scheduled status keeps the existing schedule", async (
     assert(f.logs.some(entry => entry.event === "Status already scheduled"));
 });
 
+test("the applied status echo does not cancel its profile catch-up schedule", async () => {
+    const f = fixture();
+    f.setPresence("online");
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    await f.plugin.applyStatusOnly("idle");
+    await settle();
+    f.plugin.scheduleStatusChange("idle");
+    assert.equal(f.plugin.scheduledStatus?.status, "idle");
+    // The fixture still reports the old status until the echo; the idle
+    // confirmation must not cancel the profile scheduled for later.
+    f.plugin.onDetectedStatusEvent("idle", "confirmed");
+    assert.equal(f.plugin.scheduledStatus?.status, "idle");
+    f.setPresence("idle");
+    f.plugin.drainScheduledStatus();
+    assert.equal(f.plugin.scheduledStatus?.status, "idle");
+});
+
 test("a stale presence event cannot override a pending manual status", async () => {
     let release;
     const f = fixture({ get: () => new Promise(resolve => { release = resolve; }) });
@@ -615,7 +654,8 @@ test("a stale presence event cannot override a pending manual status", async () 
     assert.equal(action.writes, 1);
     assert.equal(f.plugin.pendingStatusRequest, null);
     assert.equal(f.plugin.lastObservedStatus, "dnd");
-    assert(f.logs.some(entry => entry.event === "Stale presence ignored"));
+    assert(f.logs.some(entry => entry.event === "Stale status echo ignored"
+        || entry.event === "Stale presence ignored"));
 });
 
 test("a manual status click during a running sync is applied afterward", async () => {
@@ -649,7 +689,10 @@ test("a failed cooldown dialog falls back to applying the status now", async () 
     f.plugin.showStatusCooldown("dnd");
     await new Promise(resolve => setTimeout(resolve, 10));
     await settle();
-    assert.deepEqual(f.requests.at(-1).body, { status: "dnd" });
+    assert.deepEqual(f.requests.at(-1).body, {
+        status: "dnd",
+        custom_status: { text: "dnd text", emoji_name: null, emoji_id: null, expires_at: null }
+    });
     assert.equal(f.plugin.desiredStatus, "dnd");
     assert(f.logs.some(entry => entry.event === "Applying status-only fallback"));
 });
@@ -666,4 +709,49 @@ test("an applied avatar is remembered and not uploaded again", async () => {
         f.plugin.avatarFingerprint(f.plugin.settings.profiles.idle.avatar));
     f.plugin.settings.profiles.idle.avatar = "data:image/png;base64,changed";
     assert.equal(f.plugin.needsAvatarUpdate(f.plugin.settings.profiles.idle, f.account), true);
+});
+
+test("a stale presence echo after a manual sync does not revert the status", async () => {
+    const f = fixture();
+    f.setPresence("dnd");
+    const action = statusAction(f, "dnd");
+    await action.update("online");
+    await settle();
+    assert.equal(action.section.status.value, "online");
+    assert.equal(f.plugin.lastObservedStatus, "online");
+    const desired = f.plugin.desiredStatus;
+    const pending = f.plugin.pendingAutoSync;
+    f.plugin.onDetectedStatusEvent("dnd", "stale");
+    assert.equal(f.plugin.desiredStatus, desired);
+    assert.equal(f.plugin.pendingAutoSync, pending, "the old status must not queue an auto-sync");
+    assert.equal(action.section.status.value, "online");
+    assert.equal(action.writes, 1);
+    assert(f.logs.some(entry => entry.event === "Stale status echo ignored"));
+    f.plugin.onDetectedStatusEvent("online", "confirmed");
+    assert.equal(f.plugin.statusEchoGuard, null);
+});
+
+test("a manual status sync writes the presence to the server explicitly", async () => {
+    const f = fixture();
+    f.setPresence("dnd");
+    const action = statusAction(f, "dnd");
+    await action.update("online");
+    await settle();
+    const settingsPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me/settings");
+    assert.equal(settingsPatch.body.status, "online");
+    assert.equal(settingsPatch.body.custom_status.text, "online text");
+});
+
+test("a stale echo after Change status now keeps the requested status", async () => {
+    const f = fixture();
+    f.setPresence("dnd");
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    await f.plugin.applyStatusOnly("online");
+    await settle();
+    assert.equal(f.plugin.statusEchoGuard?.status, "online");
+    assert.equal(f.plugin.pendingAutoSync?.status, "online");
+    f.plugin.onDetectedStatusEvent("dnd", "stale");
+    assert.equal(f.plugin.desiredStatus, "online");
+    assert.equal(f.plugin.pendingAutoSync?.status, "online");
+    assert(f.logs.some(entry => entry.event === "Stale status echo ignored"));
 });
