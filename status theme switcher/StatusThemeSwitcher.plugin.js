@@ -2,13 +2,13 @@
  * @name StatusThemeSwitcher
  * @author vw
  * @description Switch your display name, avatar, and status with saved presence profiles.
- * @version 1.9.1
+ * @version 1.9.2
  */
 
 module.exports = class StatusThemeSwitcher {
     constructor() {
         this.pluginName = "StatusThemeSwitcher";
-        this.pluginVersion = "1.9.1";
+        this.pluginVersion = "1.9.2";
         this.statusGuardUnpatch = null;
         this.scheduledStatus = null;
         this.pendingStatusRequest = null;
@@ -30,6 +30,7 @@ module.exports = class StatusThemeSwitcher {
 
         this.syncInProgress = false;
         this.activeSyncStatus = null;
+        this.statusOnlyInProgress = false;
         this.serverCooldownUntil = 0;
         this.serverCooldownEstimated = false;
         this.lastAppliedAvatar = null;
@@ -120,6 +121,7 @@ module.exports = class StatusThemeSwitcher {
         this.scheduledStatus = null;
         this.pendingStatusRequest = null;
         this.pendingStatusOnly = null;
+        this.statusOnlyInProgress = false;
         this.closeCooldownDialog();
         this.statusGuardUnpatch?.();
         this.statusGuardUnpatch = null;
@@ -366,8 +368,12 @@ module.exports = class StatusThemeSwitcher {
             // local store or server until the profile request has succeeded.
             const draft = structuredClone(current);
             const result = args[1](draft);
+            // Discord's updaters normally mutate the draft, but accept a
+            // returned section too so a pure updater cannot silently no-op.
+            if (result && typeof result === "object" && result !== draft) Object.assign(draft, result);
             const before = this.normalizeStatus(current.status?.value) || this.getCurrentStatus();
             const target = this.normalizeStatus(draft.status?.value);
+            this.debugLog("Status action", { target, before, same: !!target && target === before });
             const changed = new Set([...Object.keys(current), ...Object.keys(draft)]);
             const updates = [...changed].filter(key => !this.sameSettingValue(current[key], draft[key]));
             const nextArgs = [...args];
@@ -387,7 +393,9 @@ module.exports = class StatusThemeSwitcher {
                 this.debugLog("Invisible allowed immediately");
                 return callOriginal(nextArgs);
             }
-            const seconds = this.profileSyncEnabled() ? this.getSyncCooldownSeconds(target) : 0;
+            const seconds = this.profileSyncEnabled() && this.profileHasWrites(target)
+                ? this.getSyncCooldownSeconds(target)
+                : 0;
             if (seconds > 0) {
                 this.desiredStatus = this.getCurrentStatus();
                 this.debugLog("Status change blocked", { status: target, cooldownSeconds: seconds });
@@ -407,7 +415,7 @@ module.exports = class StatusThemeSwitcher {
     }
 
     drainStatusRequest() {
-        if (this.stopped || this.syncInProgress || !this.pendingStatusRequest) return;
+        if (this.stopped || this.syncInProgress || this.statusOnlyInProgress || !this.pendingStatusRequest) return;
         const request = this.pendingStatusRequest;
         this.pendingStatusRequest = null;
         void this.executeFullSync(request.status, {
@@ -416,7 +424,7 @@ module.exports = class StatusThemeSwitcher {
     }
 
     drainStatusOnly() {
-        if (this.stopped || this.syncInProgress || !this.pendingStatusOnly) return;
+        if (this.stopped || this.syncInProgress || this.statusOnlyInProgress || !this.pendingStatusOnly) return;
         const status = this.pendingStatusOnly;
         this.pendingStatusOnly = null;
         this.applyStatusOnly(status);
@@ -432,16 +440,20 @@ module.exports = class StatusThemeSwitcher {
         if (this.stopped) return;
         const seconds = this.getSyncCooldownSeconds(target);
         this.pendingAutoSync = null;
-        this.scheduledStatus = { status: target, fromStatus: this.getCurrentStatus(), dueAt: Date.now() + seconds * 1000 };
+        // Presence can be briefly unknown during a gateway reconnect.
+        const fromStatus = this.getCurrentStatus() || this.lastObservedStatus || null;
+        this.scheduledStatus = { status: target, fromStatus, dueAt: Date.now() + seconds * 1000 };
         this.closeCooldownDialog();
         this.debugLog("Status change scheduled", { status: target, cooldownSeconds: seconds });
         this.drainScheduledStatus();
     }
 
     drainScheduledStatus() {
-        if (this.stopped || this.syncInProgress || !this.scheduledStatus) return;
+        if (this.stopped || this.syncInProgress || this.statusOnlyInProgress || !this.scheduledStatus) return;
         const pending = this.scheduledStatus;
-        if (this.getCurrentStatus() !== pending.fromStatus) {
+        const current = this.getCurrentStatus();
+        // Cancel only when both values are known and genuinely differ.
+        if (pending.fromStatus && current && current !== pending.fromStatus) {
             this.cancelScheduledStatus();
             return;
         }
@@ -541,7 +553,7 @@ module.exports = class StatusThemeSwitcher {
 
     applyStatusOnly(status) {
         if (this.stopped || !this.normalizeStatus(status)) return;
-        if (this.syncInProgress) {
+        if (this.syncInProgress || this.statusOnlyInProgress) {
             // Never drop an explicit choice because a sync happens to be running.
             this.pendingStatusOnly = status;
             this.debugLog("Status-only change queued", { status });
@@ -552,12 +564,15 @@ module.exports = class StatusThemeSwitcher {
             this.toast("Discord connection unavailable.", { type: "error" });
             return;
         }
+        const generation = this.syncGeneration;
+        this.statusOnlyInProgress = true;
         this.debugLog("Status-only bypass requested", { status });
         // Status-only changes go directly to the settings endpoint without
         // touching the profile (name/avatar). Discord allows status updates
         // even while name/avatar remains rate-limited.
         void this.apiRequest(HTTP, "patch", "/users/@me/settings", { status }, ++this.syncSequence)
             .then(() => {
+                if (this.stopped || generation !== this.syncGeneration) return;
                 this.desiredStatus = status;
                 // The profile for this status is still pending, so keep the
                 // "handled" marker clear until the name/avatar catch up.
@@ -567,8 +582,13 @@ module.exports = class StatusThemeSwitcher {
                 this.queueProfileCatchUp(status);
             })
             .catch(error => {
+                if (this.stopped || generation !== this.syncGeneration) return;
                 this.debugLog("Status-only bypass failed", this.getErrorDiagnostics(error));
                 this.toast(`Status change failed: ${this.describeSyncError(error)}`, { type: "error" });
+            })
+            .finally(() => {
+                // A stop/restart may already have reset or reused the flag.
+                if (generation === this.syncGeneration) this.statusOnlyInProgress = false;
             });
     }
 
@@ -774,19 +794,22 @@ module.exports = class StatusThemeSwitcher {
         this.showSyncHUD(statusKey, seconds, seconds > 0, reasonLabel);
     }
 
-    deferAutoSync(status, changePresence, seconds) {
+    deferAutoSync(status, changePresence, seconds, attempt = 0) {
         if (this.stopped || this.settings.manualSyncMode || this.desiredStatus !== status) return;
-        this.pendingAutoSync = { status, changePresence, dueAt: Date.now() + seconds * 1000 };
-        this.debugLog("Automatic sync waiting", { status, cooldownSeconds: seconds });
+        this.pendingAutoSync = { status, changePresence, dueAt: Date.now() + seconds * 1000, attempt };
+        this.debugLog("Automatic sync waiting", { status, cooldownSeconds: seconds, attempt });
     }
 
     drainAutoSync() {
-        if (this.stopped || this.settings.manualSyncMode || this.syncInProgress || this.pendingStatusRequest || this.scheduledStatus || this.cooldownDialog || !this.pendingAutoSync) return;
+        if (this.stopped || this.settings.manualSyncMode || this.syncInProgress || this.statusOnlyInProgress
+            || this.pendingStatusRequest || this.scheduledStatus || this.cooldownDialog || !this.pendingAutoSync) return;
         const pending = this.pendingAutoSync;
         if (Date.now() < pending.dueAt) return;
         this.pendingAutoSync = null;
-        // executeFullSync owns cooldown/error handling; a normal failure does not loop.
-        void this.executeFullSync(pending.status, { automatic: true, changePresence: pending.changePresence });
+        // executeFullSync owns cooldown/error handling and bounded retries.
+        void this.executeFullSync(pending.status, {
+            automatic: true, changePresence: pending.changePresence, autoAttempt: pending.attempt || 0
+        });
     }
 
     /* -------------------------------------------------------------
@@ -810,6 +833,15 @@ module.exports = class StatusThemeSwitcher {
         return this.settings.syncDisplayName !== false || this.settings.syncAvatar !== false;
     }
 
+    profileHasWrites(status) {
+        // A status whose preset has no name or avatar never writes the account,
+        // so the avatar cooldown must not block it.
+        const profile = this.settings.profiles?.[status];
+        if (!profile) return false;
+        return (this.settings.syncDisplayName !== false && !!profile.displayName?.trim())
+            || (this.settings.syncAvatar !== false && !!profile.avatar);
+    }
+
     async executeFullSync(targetStatus, options = {}) {
         if (this.stopped) return false;
         const generation = this.syncGeneration;
@@ -821,7 +853,20 @@ module.exports = class StatusThemeSwitcher {
             return false;
         }
         const savedProfile = this.settings.profiles[targetStatus];
-        if (!savedProfile) return false;
+        if (!savedProfile) {
+            // Never swallow the status just because its preset is missing.
+            this.debugLog("Sync skipped", { status: targetStatus, reason: "preset missing" });
+            if (options.applyPresence) {
+                try {
+                    await options.applyPresence();
+                } catch (error) {
+                    this.debugLog("Presence apply failed", this.getErrorDiagnostics(error));
+                }
+            } else if (options.scheduled && this.normalizeStatus(targetStatus)) {
+                this.pendingStatusOnly = targetStatus;
+            }
+            return false;
+        }
         const sync = ++this.syncSequence;
         const startedAt = Date.now();
         const profile = { ...savedProfile };
@@ -842,7 +887,9 @@ module.exports = class StatusThemeSwitcher {
             if (!HTTP || !currentUser || !Dispatcher) {
                 throw new Error("Discord connection unavailable. Reload Discord and try again.");
             }
-            const cooldown = this.profileSyncEnabled() ? this.getSyncCooldownSeconds(targetStatus) : 0;
+            const cooldown = this.profileSyncEnabled() && this.profileHasWrites(targetStatus)
+                ? this.getSyncCooldownSeconds(targetStatus)
+                : 0;
             if (cooldown) {
                 this.debugLog("Sync blocked", { sync, cooldownSeconds: cooldown });
                 if (automatic) this.deferAutoSync(targetStatus, changePresence, cooldown);
@@ -876,14 +923,21 @@ module.exports = class StatusThemeSwitcher {
                     nameMatches: body.global_name ? user?.global_name === body.global_name : null,
                     avatarPresent: !!user?.avatar
                 });
-                if (!user || user.id !== currentUser.id
-                    || (body.global_name && user.global_name !== body.global_name)
-                    || (body.avatar && !user.avatar)) {
+                if (!user || user.id !== currentUser.id) {
                     throw new Error("Discord did not confirm the profile change. Check your profile before retrying.");
+                }
+                // Discord can normalize a display name (for example, Unicode or
+                // whitespace). A normalization is still a successful change and
+                // must never block the status that follows it.
+                if (body.global_name && user.global_name !== body.global_name) {
+                    this.debugLog("Display name normalized", { sync, requested: body.global_name, returned: user.global_name });
+                }
+                if (body.avatar && !user.avatar) {
+                    this.debugLog("Avatar not confirmed", { sync });
                 }
                 accountUpdated = true;
                 this.lastHandledStatus = null;
-                if (body.avatar) {
+                if (body.avatar && user.avatar) {
                     this.recordAvatarChange();
                     this.lastAppliedAvatar = { userId: user.id, data: body.avatar, hash: user.avatar };
                 }
@@ -910,6 +964,12 @@ module.exports = class StatusThemeSwitcher {
                 await options.applyPresence();
                 presenceApplied = true;
                 if (!isCurrent()) return false;
+            }
+            const stillWanted = !(automatic || options.userRequested || options.scheduled)
+                || this.desiredStatus === targetStatus;
+            if (!stillWanted) {
+                this.debugLog("Status write superseded", { sync, status: targetStatus, desired: this.desiredStatus });
+                return false;
             }
             stage = "status";
             const text = profile.statusText?.trim();
@@ -942,25 +1002,59 @@ module.exports = class StatusThemeSwitcher {
             if (!isCurrent()) return false;
             const details = this.describeSyncError(error);
             const limited = this.serverCooldownUntil > Date.now();
+            const retryable = this.isRetryableSyncError(error);
             // The account (name/avatar) already changed. Let the status follow,
             // otherwise the profile and presence disagree until the next sync.
-            let profileApplied = presenceApplied;
+            let statusApplied = presenceApplied;
             if (!presenceApplied && accountUpdated && options.applyPresence && stage !== "presence" && this.desiredStatus === targetStatus) {
                 try {
                     stage = "presence";
                     await options.applyPresence();
-                    profileApplied = true;
+                    statusApplied = true;
                     this.debugLog("Presence applied to match the profile", { sync });
                 } catch (presenceError) {
                     this.debugLog("Presence apply failed", { sync, ...this.getErrorDiagnostics(presenceError) });
                 }
             }
-            if (profileApplied) {
-                // Status and profile now agree; only the status text is left.
-                // Leave lastHandledStatus unset so a presence event cannot
-                // cancel the queued text retry.
-                this.debugLog("Status text pending", { sync, stage });
-                this.queueProfileCatchUp(targetStatus);
+            // A user-requested or scheduled change must not be lost because a
+            // name/avatar request failed. Cooldowns are the exception: keep the
+            // status and profile together and let the dialog/schedule handle it.
+            if (!statusApplied && !limited && this.desiredStatus === targetStatus
+                && stage !== "presence" && (options.userRequested || options.scheduled)) {
+                if (options.applyPresence) {
+                    try {
+                        stage = "presence";
+                        await options.applyPresence();
+                        statusApplied = true;
+                        this.debugLog("Status applied after profile error", { sync });
+                    } catch (presenceError) {
+                        this.debugLog("Presence apply failed", { sync, ...this.getErrorDiagnostics(presenceError) });
+                    }
+                } else if (options.scheduled) {
+                    // Scheduled changes have no original updater. Queue the
+                    // status-only write; the heartbeat runs it after this sync.
+                    this.pendingStatusOnly = targetStatus;
+                    statusApplied = true;
+                    this.debugLog("Status-only fallback queued", { sync });
+                }
+            }
+            if (statusApplied) {
+                if (limited || retryable) {
+                    // Transient failure: retry the profile/text automatically.
+                    // Leave lastHandledStatus unset so a presence event cannot
+                    // cancel the queued retry.
+                    this.debugLog(accountUpdated ? "Status text pending" : "Profile pending after status", {
+                        sync, stage, retryable, limited
+                    });
+                    this.queueProfileCatchUp(targetStatus);
+                } else {
+                    // Permanent profile error (validation/captcha). The status
+                    // still changed; report once and stop retrying.
+                    this.lastHandledStatus = targetStatus;
+                    this.hudDismissedStatus = null;
+                    const prefix = accountUpdated ? "Profile partially updated." : "Status changed; profile not updated.";
+                    this.toast(`${prefix} ${details}`, { type: "error", timeout: 10000 });
+                }
                 return false;
             }
             if (options.userRequested && this.desiredStatus === targetStatus && limited) {
@@ -968,13 +1062,25 @@ module.exports = class StatusThemeSwitcher {
                 this.showStatusCooldown(targetStatus);
                 return false;
             }
-            if (options.scheduled && this.desiredStatus === targetStatus && this.serverCooldownUntil > Date.now()) {
+            if (options.scheduled && this.desiredStatus === targetStatus && limited) {
                 this.scheduleStatusChange(targetStatus);
                 return false;
             }
-            if (automatic && this.serverCooldownUntil > Date.now()) {
-                this.deferAutoSync(targetStatus, changePresence, Math.ceil((this.serverCooldownUntil - Date.now()) / 1000));
-                return false;
+            if (automatic) {
+                if (limited) {
+                    this.deferAutoSync(targetStatus, changePresence, Math.ceil((this.serverCooldownUntil - Date.now()) / 1000));
+                    return false;
+                }
+                const attempt = Number(options.autoAttempt) || 0;
+                if (retryable && attempt < 2) {
+                    const delay = 5 * Math.pow(3, attempt);
+                    this.deferAutoSync(targetStatus, changePresence, delay, attempt + 1);
+                    this.debugLog("Automatic sync retry", { sync, attempt: attempt + 1, delaySeconds: delay });
+                    return false;
+                }
+                // The presence is already correct for a detected change, so do
+                // not let the next presence event start the same failing sync.
+                if (this.getCurrentStatus() === targetStatus) this.lastHandledStatus = targetStatus;
             }
             const prefix = accountUpdated
                 ? (stage === "status" ? "Profile saved; status failed." : "Profile saved; sync could not finish.")
@@ -1000,6 +1106,15 @@ module.exports = class StatusThemeSwitcher {
         if (!response || response.ok === false || response.status >= 400) {
             throw response || new Error("Discord returned no response. Try again.");
         }
+    }
+
+    isRetryableSyncError(error) {
+        const status = Number(error?.status ?? error?.response?.status);
+        // Network/timeout failures and Discord server errors are transient.
+        if (!Number.isFinite(status) || status <= 0) return true;
+        // 429 retries after the cooldown recorded by describeSyncError.
+        if (status === 429) return true;
+        return status >= 500;
     }
 
     describeSyncError(error) {

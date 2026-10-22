@@ -180,16 +180,72 @@ test("try first: a server rate limit keeps the native status unchanged and opens
     assert.equal(f.requests.length, 2, "known cooldown must not send another attempt");
 });
 
-test("normal validation errors neither start a timer nor change native status", async () => {
+test("a profile validation error still applies the requested status", async () => {
     const f = fixture({ patch: () => { throw { status: 400, body: { code: 50035,
         errors: { global_name: { _errors: [{ code: "BASE_TYPE_MAX_LENGTH", message: "Name too long" }] } } } }; } });
     const action = statusAction(f);
     f.plugin.showStatusCooldown = () => assert.fail("Not a rate limit");
     await action.update("idle");
     await settle();
-    assert.equal(action.writes, 0);
+    assert.equal(action.writes, 1, "the status must not be lost");
+    assert.equal(action.section.status.value, "idle");
     assert.equal(f.plugin.getSyncCooldownSeconds(), 0);
+    assert.equal(f.plugin.pendingAutoSync, null, "a validation error is not retried");
     assert(f.toasts.some(toast => toast.type === "error"));
+});
+
+test("a transient profile failure still applies a user-requested status", async () => {
+    let failCheck = true;
+    const f = fixture({ get: () => {
+        if (failCheck) {
+            failCheck = false;
+            throw { status: 503, body: { message: "Service unavailable" } };
+        }
+        return { status: 200, ok: true, body: { ...f.account } };
+    } });
+    const action = statusAction(f);
+    await action.update("dnd");
+    await settle();
+    assert.equal(action.writes, 1, "the status must follow even when the profile check fails");
+    assert.equal(action.section.status.value, "dnd");
+    assert.equal(f.plugin.pendingAutoSync.status, "dnd", "the profile is queued for retry");
+
+    f.plugin.pendingAutoSync.dueAt = 0;
+    f.plugin.drainAutoSync();
+    await settle();
+    assert.equal(f.plugin.lastHandledStatus, "dnd");
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch.body.global_name, "dnd name");
+});
+
+test("automatic syncs retry transient errors a bounded number of times", async () => {
+    let statusWrites = 0;
+    const f = fixture({ patch: request => {
+        if (request.url === "/users/@me/settings") {
+            statusWrites++;
+            throw { status: 503, body: { message: "Service unavailable" } };
+        }
+        if (request.body.avatar) f.account.avatar = `hash-${request.body.avatar}`;
+        return { status: 200, ok: true, body: { ...f.account } };
+    } });
+    f.plugin.onDetectedStatusEvent("idle", "test");
+    await settle();
+    assert.equal(statusWrites, 1);
+    assert.equal(f.plugin.pendingAutoSync.attempt, 1);
+    assert(f.plugin.pendingAutoSync.dueAt > Date.now(), "the retry is delayed");
+
+    f.plugin.pendingAutoSync.dueAt = 0;
+    f.plugin.drainAutoSync();
+    await settle();
+    assert.equal(statusWrites, 2);
+    assert.equal(f.plugin.pendingAutoSync.attempt, 2);
+
+    f.plugin.pendingAutoSync.dueAt = 0;
+    f.plugin.drainAutoSync();
+    await settle();
+    assert.equal(statusWrites, 3);
+    assert.equal(f.plugin.pendingAutoSync, null, "retries stop after three attempts");
+    assert(f.toasts.some(toast => toast.type === "error"), "the final failure is reported once");
 });
 
 test("rate-limit field errors without retry_after use an explicitly estimated timer", async () => {
