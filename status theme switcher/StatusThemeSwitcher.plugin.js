@@ -2,19 +2,21 @@
  * @name StatusThemeSwitcher
  * @author vw
  * @description Switch your display name, avatar, and status with saved presence profiles.
- * @version 1.9.2
+ * @version 1.9.3
  */
 
 module.exports = class StatusThemeSwitcher {
     constructor() {
         this.pluginName = "StatusThemeSwitcher";
-        this.pluginVersion = "1.9.2";
+        this.pluginVersion = "1.9.3";
         this.statusGuardUnpatch = null;
         this.scheduledStatus = null;
         this.pendingStatusRequest = null;
         this.pendingStatusOnly = null;
         this.cooldownDialog = null;
         this.cooldownDialogTimer = null;
+        this.cooldownDialogOpenTimer = null;
+        this.syncRunToken = 0;
         this.debugEntries = [];
         this.debugLogView = null;
         this.syncSequence = 0;
@@ -96,6 +98,12 @@ module.exports = class StatusThemeSwitcher {
     start() {
         this.stopped = false;
         this.syncGeneration++;
+        this.syncRunToken++;
+        this.syncInProgress = false;
+        this.statusOnlyInProgress = false;
+        this.activeSyncStatus = null;
+        this.pendingStatusRequest = null;
+        this.scheduledStatus = null;
         this.lastHandledStatus = null;
         this.pendingAutoSync = null;
         this.pendingStatusOnly = null;
@@ -105,6 +113,10 @@ module.exports = class StatusThemeSwitcher {
         this.httpModule = null;
         this.modules = null;
         this.loadSettings();
+        const appliedAvatar = BdApi.Data.load(this.pluginName, "lastAppliedAvatar");
+        if (appliedAvatar && appliedAvatar.userId && appliedAvatar.hash) {
+            this.lastAppliedAvatar = appliedAvatar;
+        }
         this.debugLog("Plugin started");
         this.logModuleAvailability();
         this.bindEvents();
@@ -117,6 +129,9 @@ module.exports = class StatusThemeSwitcher {
     stop() {
         this.stopped = true;
         this.syncGeneration++;
+        this.syncRunToken++;
+        this.syncInProgress = false;
+        this.activeSyncStatus = null;
         this.pendingAutoSync = null;
         this.scheduledStatus = null;
         this.pendingStatusRequest = null;
@@ -385,10 +400,12 @@ module.exports = class StatusThemeSwitcher {
                 return result;
             };
             if (!target || target === before) return callOriginal(nextArgs);
-            this.cancelScheduledStatus();
-            this.pendingStatusRequest = null;
-            this.pendingAutoSync = null;
+            const alreadyScheduled = this.scheduledStatus?.status === target;
             if (target === "invisible") {
+                this.cancelScheduledStatus();
+                this.pendingStatusRequest = null;
+                this.pendingAutoSync = null;
+                this.pendingStatusOnly = null;
                 this.desiredStatus = target;
                 this.debugLog("Invisible allowed immediately");
                 return callOriginal(nextArgs);
@@ -397,14 +414,59 @@ module.exports = class StatusThemeSwitcher {
                 ? this.getSyncCooldownSeconds(target)
                 : 0;
             if (seconds > 0) {
+                if (alreadyScheduled) {
+                    // Clicking the status that is already scheduled must never
+                    // cancel or restart that schedule.
+                    this.debugLog("Status already scheduled", {
+                        status: target,
+                        remainingSeconds: Math.max(0, Math.ceil((this.scheduledStatus.dueAt - Date.now()) / 1000))
+                    });
+                    this.showStatusCooldown(target);
+                    return Promise.resolve();
+                }
+                // The newest explicit choice wins, but only once the new
+                // choice has been accepted (here: blocked with an escape
+                // hatch). Clear stale queued work so it cannot overwrite it.
+                this.cancelScheduledStatus();
+                this.pendingStatusRequest = null;
+                this.pendingStatusOnly = null;
+                this.pendingAutoSync = null;
                 this.desiredStatus = this.getCurrentStatus();
                 this.debugLog("Status change blocked", { status: target, cooldownSeconds: seconds });
                 this.showStatusCooldown(target);
                 return Promise.resolve();
             }
+            // The user is applying this status now, so any future schedule for
+            // it (or an older choice) is superseded.
+            this.cancelScheduledStatus();
+            this.pendingAutoSync = null;
+            this.pendingStatusOnly = null;
             this.desiredStatus = target;
             this.closeCooldownDialog();
-            this.pendingStatusRequest = { status: target, applyPresence: () => callOriginal(nextArgs) };
+            const existingRequest = this.pendingStatusRequest;
+            if (existingRequest?.status === target) {
+                // Duplicate click: keep the queued request instead of
+                // replacing it and potentially sending a second write.
+                this.drainStatusRequest();
+                return Promise.resolve();
+            }
+            if (existingRequest) {
+                this.debugLog("Status request superseded", {
+                    previous: existingRequest.status, nextStatus: target
+                });
+            }
+            this.pendingStatusRequest = {
+                status: target,
+                attempts: 0,
+                inFlight: false,
+                presenceApplied: false
+            };
+            const request = this.pendingStatusRequest;
+            request.applyPresence = async () => {
+                const result = await callOriginal(nextArgs);
+                request.presenceApplied = true;
+                return result;
+            };
             this.drainStatusRequest();
             return Promise.resolve();
         } catch (error) {
@@ -417,9 +479,32 @@ module.exports = class StatusThemeSwitcher {
     drainStatusRequest() {
         if (this.stopped || this.syncInProgress || this.statusOnlyInProgress || !this.pendingStatusRequest) return;
         const request = this.pendingStatusRequest;
-        this.pendingStatusRequest = null;
+        if (request.inFlight) return;
+        request.attempts = (request.attempts || 0) + 1;
+        request.inFlight = true;
         void this.executeFullSync(request.status, {
-            userRequested: true, changePresence: false, applyPresence: request.applyPresence
+            userRequested: true,
+            changePresence: false,
+            applyPresence: request.applyPresence,
+            request
+        }).catch(error => {
+            this.debugLog("Status request failed", this.getErrorDiagnostics(error));
+        }).finally(() => {
+            request.inFlight = false;
+            if (this.pendingStatusRequest !== request) return;
+            const applied = request.presenceApplied || this.getCurrentStatus() === request.status;
+            const coolingDown = this.getSyncCooldownSeconds(request.status) > 0;
+            if (applied || coolingDown || request.attempts >= 3) {
+                // Keep the request until it actually lands (or the dialog
+                // provides an escape hatch), so an early return cannot drop
+                // the user's manual choice.
+                this.pendingStatusRequest = null;
+                this.debugLog("Status request settled", {
+                    status: request.status,
+                    attempts: request.attempts,
+                    reason: applied ? "applied" : coolingDown ? "cooldown" : "retry-exhausted"
+                });
+            }
         });
     }
 
@@ -427,6 +512,11 @@ module.exports = class StatusThemeSwitcher {
         if (this.stopped || this.syncInProgress || this.statusOnlyInProgress || !this.pendingStatusOnly) return;
         const status = this.pendingStatusOnly;
         this.pendingStatusOnly = null;
+        const pending = this.pendingStatusRequest;
+        if (pending && pending.status !== status) {
+            this.debugLog("Stale status-only dropped", { status, pending: pending.status });
+            return;
+        }
         this.applyStatusOnly(status);
     }
 
@@ -437,9 +527,23 @@ module.exports = class StatusThemeSwitcher {
     }
 
     scheduleStatusChange(target) {
-        if (this.stopped) return;
+        if (this.stopped || !this.normalizeStatus(target)) return;
+        const existing = this.scheduledStatus;
+        if (existing?.status === target) {
+            // A second click on the same scheduled status is a confirmation,
+            // not a cancellation. Keep the original due time.
+            this.closeCooldownDialog();
+            this.debugLog("Status already scheduled", {
+                status: target,
+                remainingSeconds: Math.max(0, Math.ceil((existing.dueAt - Date.now()) / 1000))
+            });
+            this.drainScheduledStatus();
+            return;
+        }
         const seconds = this.getSyncCooldownSeconds(target);
         this.pendingAutoSync = null;
+        this.pendingStatusRequest = null;
+        this.pendingStatusOnly = null;
         // Presence can be briefly unknown during a gateway reconnect.
         const fromStatus = this.getCurrentStatus() || this.lastObservedStatus || null;
         this.scheduledStatus = { status: target, fromStatus, dueAt: Date.now() + seconds * 1000 };
@@ -470,6 +574,8 @@ module.exports = class StatusThemeSwitcher {
     }
 
     closeCooldownDialog() {
+        if (this.cooldownDialogOpenTimer) clearTimeout(this.cooldownDialogOpenTimer);
+        this.cooldownDialogOpenTimer = null;
         if (this.cooldownDialogTimer) clearInterval(this.cooldownDialogTimer);
         this.cooldownDialogTimer = null;
         if (this.cooldownDialog?.open) this.cooldownDialog.close();
@@ -479,21 +585,30 @@ module.exports = class StatusThemeSwitcher {
 
     showStatusCooldown(target) {
         if (this.stopped) return;
+        if (this.cooldownDialogOpenTimer) clearTimeout(this.cooldownDialogOpenTimer);
         // Open outside Discord's settings update cycle; showing a modal from
         // inside the patched updater can interrupt its render pass.
-        setTimeout(() => {
+        this.cooldownDialogOpenTimer = setTimeout(() => {
+            this.cooldownDialogOpenTimer = null;
             if (this.stopped) return;
             try {
                 this.openStatusCooldown(target);
+                if (!this.cooldownDialog) throw new Error("Cooldown dialog did not open");
             } catch (error) {
+                // A dialog failure must never silently swallow the status
+                // change. Fall back to the explicit status-only path and let
+                // the profile catch up after the cooldown.
                 this.debugLog("Cooldown dialog failed", this.getErrorDiagnostics(error));
+                this.debugLog("Applying status-only fallback", { status: target });
+                this.desiredStatus = target;
+                void this.applyStatusOnly(target);
             }
         }, 0);
     }
 
     openStatusCooldown(target) {
         this.closeCooldownDialog();
-        if (!document.body) return;
+        if (!document.body) throw new Error("document.body is unavailable");
         const dialog = document.createElement("dialog");
         dialog.setAttribute("aria-labelledby", "sts-cooldown-title");
         Object.assign(dialog.style, {
@@ -501,16 +616,16 @@ module.exports = class StatusThemeSwitcher {
             border: "1px solid #3f4147", borderRadius: "8px", background: "#313338", color: "#f2f3f5",
             boxShadow: "0 16px 48px #0009", font: "14px/1.5 var(--font-primary, 'gg sans', sans-serif)"
         });
-        const buttonStyle = "padding:9px 12px; border:0; border-radius:4px; color:white; cursor:pointer; font-size:13px; white-space:nowrap; font-variant-numeric:tabular-nums;";
+        const buttonStyle = "flex:1 1 0; padding:9px 12px; border:0; border-radius:4px; color:white; cursor:pointer; font-size:13px; white-space:nowrap; font-variant-numeric:tabular-nums;";
         dialog.innerHTML = `
             <style>dialog.sts-cooldown::backdrop { background:rgba(0,0,0,.7); }</style>
             <button type="button" aria-label="Close" style="position:absolute; top:10px; right:12px; border:0; background:none; color:#b5bac1; font-size:22px; cursor:pointer;">×</button>
             <h2 id="sts-cooldown-title" style="font-size:20px; margin:0 24px 12px 0;">Status on cooldown</h2>
             <p style="color:#b5bac1; margin:0 0 20px;" aria-live="polite"></p>
-            <div style="display:flex; flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; gap:8px;">
                 <button type="button" data-action="close" style="${buttonStyle} background:#4e5058;">Close</button>
                 <button type="button" data-action="status-only" style="${buttonStyle} background:#4f545c;">Change status now</button>
-                <button type="button" data-action="schedule" style="${buttonStyle} background:#5865f2; flex:1;"></button>
+                <button type="button" data-action="schedule" style="${buttonStyle} background:#5865f2;"></button>
             </div>`;
         dialog.className = "sts-cooldown";
         const names = { online: "Online", idle: "Idle", dnd: "Do Not Disturb", invisible: "Invisible" };
@@ -535,20 +650,41 @@ module.exports = class StatusThemeSwitcher {
                 ? `Change in ${formatCountdown(seconds)}`
                 : "Change now";
         };
-        dialog.querySelector('[aria-label="Close"]').onclick = () => this.closeCooldownDialog();
-        dialog.querySelector('[data-action="close"]').onclick = () => this.closeCooldownDialog();
-        dialog.querySelector('[data-action="schedule"]').onclick = () => this.scheduleStatusChange(target);
-        dialog.querySelector('[data-action="status-only"]').onclick = () => {
+        // Ignore clicks from a dialog that has already been replaced/closed.
+        const act = fn => () => {
+            if (this.cooldownDialog !== dialog) return;
+            fn();
+        };
+        dialog.querySelector('[aria-label="Close"]').onclick = act(() => this.closeCooldownDialog());
+        dialog.querySelector('[data-action="close"]').onclick = act(() => this.closeCooldownDialog());
+        dialog.querySelector('[data-action="schedule"]').onclick = act(() => this.scheduleStatusChange(target));
+        dialog.querySelector('[data-action="status-only"]').onclick = act(() => {
+            // This is the explicit bypass: the newest choice wins over any
+            // queued request or schedule.
+            this.pendingStatusRequest = null;
+            this.pendingStatusOnly = null;
+            this.pendingAutoSync = null;
+            this.cancelScheduledStatus();
             this.closeCooldownDialog();
             void this.applyStatusOnly(target);
-        };
+        });
         dialog.addEventListener("cancel", event => { event.preventDefault(); this.closeCooldownDialog(); });
         dialog.addEventListener("click", event => { if (event.target === dialog) this.closeCooldownDialog(); });
-        this.cooldownDialog = dialog;
         document.body.appendChild(dialog);
-        update();
-        dialog.showModal();
-        this.cooldownDialogTimer = setInterval(update, 1000);
+        try {
+            dialog.showModal();
+        } catch (error) {
+            dialog.remove();
+            throw error;
+        }
+        this.cooldownDialog = dialog;
+        try {
+            update();
+            this.cooldownDialogTimer = setInterval(update, 1000);
+        } catch (error) {
+            this.closeCooldownDialog();
+            throw error;
+        }
     }
 
     applyStatusOnly(status) {
@@ -771,6 +907,14 @@ module.exports = class StatusThemeSwitcher {
         const statusKey = this.normalizeStatus(detectedStatus);
         if (!statusKey) return;
         if (this.scheduledStatus && statusKey !== this.scheduledStatus.fromStatus) this.cancelScheduledStatus();
+        const pending = this.pendingStatusRequest;
+        if (pending && !options.force && statusKey !== pending.status) {
+            // The presence store still reports the previous status while a
+            // manual change is being applied. That stale observation must not
+            // overwrite the user's explicit choice.
+            this.debugLog("Stale presence ignored", { observed: statusKey, pending: pending.status });
+            return;
+        }
         this.desiredStatus = statusKey;
         if (!this.settings.manualSyncMode) {
             // Keep the latest request, even if a different profile is being saved.
@@ -815,12 +959,27 @@ module.exports = class StatusThemeSwitcher {
     /* -------------------------------------------------------------
      * Full Sync Execution (Changes Status and Profile Together)
      * ------------------------------------------------------------- */
+    avatarFingerprint(data) {
+        if (!data) return null;
+        let hash = 2166136261;
+        for (let i = 0; i < data.length; i++) {
+            hash ^= data.charCodeAt(i);
+            hash = Math.imul(hash, 16777619);
+        }
+        return `${data.length}:${(hash >>> 0).toString(16)}`;
+    }
+
     needsAvatarUpdate(profile, user) {
         if (!profile.avatar) return false;
-        return !this.lastAppliedAvatar
-            || this.lastAppliedAvatar.userId !== user?.id
-            || this.lastAppliedAvatar.data !== profile.avatar
-            || this.lastAppliedAvatar.hash !== user?.avatar;
+        if (!this.lastAppliedAvatar) return true;
+        if (this.lastAppliedAvatar.userId !== user?.id) return true;
+        if (this.lastAppliedAvatar.hash !== user?.avatar) return true;
+        // Fingerprints survive a plugin restart without storing a second copy
+        // of the (potentially large) avatar payload.
+        if (this.lastAppliedAvatar.fingerprint) {
+            return this.lastAppliedAvatar.fingerprint !== this.avatarFingerprint(profile.avatar);
+        }
+        return this.lastAppliedAvatar.data !== profile.avatar;
     }
 
     getSyncCooldownSeconds() {
@@ -844,6 +1003,11 @@ module.exports = class StatusThemeSwitcher {
 
     async executeFullSync(targetStatus, options = {}) {
         if (this.stopped) return false;
+        if (options.request && this.pendingStatusRequest === options.request) {
+            // Reassert the explicit choice: a passive presence echo may have
+            // arrived since the request was queued.
+            this.desiredStatus = targetStatus;
+        }
         const generation = this.syncGeneration;
         const isCurrent = () => !this.stopped && generation === this.syncGeneration;
         const automatic = options.automatic === true;
@@ -875,6 +1039,7 @@ module.exports = class StatusThemeSwitcher {
             hasName: !!profile.displayName?.trim(), hasAvatar: !!profile.avatar,
             hasStatusText: !!profile.statusText?.trim()
         });
+        const runToken = ++this.syncRunToken;
         this.syncInProgress = true;
         this.activeSyncStatus = targetStatus;
         let stage = "connection";
@@ -939,7 +1104,12 @@ module.exports = class StatusThemeSwitcher {
                 this.lastHandledStatus = null;
                 if (body.avatar && user.avatar) {
                     this.recordAvatarChange();
-                    this.lastAppliedAvatar = { userId: user.id, data: body.avatar, hash: user.avatar };
+                    this.lastAppliedAvatar = {
+                        userId: user.id,
+                        fingerprint: this.avatarFingerprint(body.avatar),
+                        hash: user.avatar
+                    };
+                    BdApi.Data.save(this.pluginName, "lastAppliedAvatar", this.lastAppliedAvatar);
                 }
                 if (!isCurrent()) return false;
                 stage = "profile refresh";
@@ -993,7 +1163,9 @@ module.exports = class StatusThemeSwitcher {
             }
             if (!isCurrent()) return false;
             this.lastHandledStatus = targetStatus;
-            if (changePresence && (!automatic || this.desiredStatus === targetStatus)) this.lastObservedStatus = targetStatus;
+            if ((changePresence || presenceApplied) && (!automatic || this.desiredStatus === targetStatus)) {
+                this.lastObservedStatus = targetStatus;
+            }
             this.hudDismissedStatus = null;
             this.debugLog("Sync completed", { sync, elapsedMs: Date.now() - startedAt });
             return true;
@@ -1096,9 +1268,11 @@ module.exports = class StatusThemeSwitcher {
             }
             return false;
         } finally {
-            this.syncInProgress = false;
-            this.activeSyncStatus = null;
-            this.setSyncBusy(false);
+            if (runToken === this.syncRunToken) {
+                this.syncInProgress = false;
+                this.activeSyncStatus = null;
+                this.setSyncBusy(false);
+            }
         }
     }
 

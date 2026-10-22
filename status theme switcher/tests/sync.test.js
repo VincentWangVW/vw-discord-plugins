@@ -580,3 +580,90 @@ test("automatic default migrates once and preserves subsequent manual choices", 
     assert.equal(next.settings.manualSyncMode, true);
     BdApi.Data.load = () => undefined;
 });
+
+test("clicking an already scheduled status keeps the existing schedule", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    let popup = null;
+    f.plugin.showStatusCooldown = target => { popup = target; };
+    f.plugin.scheduleStatusChange("dnd");
+    const dueAt = f.plugin.scheduledStatus.dueAt;
+    await action.update("dnd");
+    assert.equal(f.plugin.scheduledStatus?.status, "dnd", "the schedule must survive a repeated click");
+    assert.equal(f.plugin.scheduledStatus?.dueAt, dueAt, "the due time must not be restarted");
+    assert.equal(action.writes, 0);
+    assert.equal(f.requests.length, 0);
+    assert.equal(popup, "dnd");
+    assert(f.logs.some(entry => entry.event === "Status already scheduled"));
+});
+
+test("a stale presence event cannot override a pending manual status", async () => {
+    let release;
+    const f = fixture({ get: () => new Promise(resolve => { release = resolve; }) });
+    const action = statusAction(f);
+    await action.update("dnd");
+    await settle();
+    assert.equal(f.plugin.pendingStatusRequest?.status, "dnd");
+    assert.equal(typeof release, "function");
+    f.plugin.onDetectedStatusEvent("online", "stale");
+    assert.equal(f.plugin.desiredStatus, "dnd");
+    assert.equal(f.plugin.pendingStatusRequest?.status, "dnd");
+    release({ status: 200, body: { ...f.account } });
+    await settle();
+    assert.equal(action.section.status.value, "dnd");
+    assert.equal(action.writes, 1);
+    assert.equal(f.plugin.pendingStatusRequest, null);
+    assert.equal(f.plugin.lastObservedStatus, "dnd");
+    assert(f.logs.some(entry => entry.event === "Stale presence ignored"));
+});
+
+test("a manual status click during a running sync is applied afterward", async () => {
+    let release;
+    const f = fixture({ get: () => new Promise(resolve => { release = resolve; }) });
+    const action = statusAction(f);
+    f.plugin.onDetectedStatusEvent("idle", "test");
+    await settle();
+    assert.equal(f.plugin.syncInProgress, true);
+    await action.update("dnd");
+    assert.equal(f.plugin.pendingStatusRequest?.status, "dnd");
+    assert.equal(action.writes, 0);
+    // The superseded automatic sync must finish without applying presence.
+    release({ status: 200, body: { ...f.account } });
+    await settle();
+    assert.equal(action.writes, 0);
+    assert.equal(f.plugin.pendingStatusRequest?.status, "dnd");
+    f.plugin.drainStatusRequest();
+    await settle();
+    release({ status: 200, body: { ...f.account } });
+    await settle();
+    assert.equal(action.section.status.value, "dnd");
+    assert.equal(action.writes, 1);
+    assert.equal(f.plugin.pendingStatusRequest, null);
+});
+
+test("a failed cooldown dialog falls back to applying the status now", async () => {
+    const f = fixture();
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.openStatusCooldown = () => { throw new Error("dialog unavailable"); };
+    f.plugin.showStatusCooldown("dnd");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await settle();
+    assert.deepEqual(f.requests.at(-1).body, { status: "dnd" });
+    assert.equal(f.plugin.desiredStatus, "dnd");
+    assert(f.logs.some(entry => entry.event === "Applying status-only fallback"));
+});
+
+test("an applied avatar is remembered and not uploaded again", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    await action.update("idle");
+    await settle();
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch.body.avatar, f.plugin.settings.profiles.idle.avatar);
+    assert.equal(f.plugin.needsAvatarUpdate(f.plugin.settings.profiles.idle, f.account), false);
+    assert.equal(f.plugin.lastAppliedAvatar.fingerprint,
+        f.plugin.avatarFingerprint(f.plugin.settings.profiles.idle.avatar));
+    f.plugin.settings.profiles.idle.avatar = "data:image/png;base64,changed";
+    assert.equal(f.plugin.needsAvatarUpdate(f.plugin.settings.profiles.idle, f.account), true);
+});
