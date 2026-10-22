@@ -765,6 +765,12 @@ module.exports = class StatusThemeSwitcher {
     queueProfileCatchUp(status) {
         const seconds = this.getSyncCooldownSeconds(status);
         if (this.settings.manualSyncMode) {
+            // The centered cooldown dialog already explains the wait and owns
+            // the schedule button; do not stack a second bottom-right prompt.
+            if (this.cooldownDialog || this.cooldownDialogOpenTimer) {
+                this.debugLog("Profile prompt deferred to cooldown dialog", { status });
+                return;
+            }
             // The user explicitly chose to change the status now, so make the
             // follow-up profile prompt visible even if the HUD is normally off.
             this.showSyncHUD(status, seconds, seconds > 0, "Status changed", true);
