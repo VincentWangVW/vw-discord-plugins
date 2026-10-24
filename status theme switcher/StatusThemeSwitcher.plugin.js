@@ -1,14 +1,14 @@
 /**
  * @name StatusThemeSwitcher
  * @author vw
- * @description Switch your display name, avatar, and status with saved presence profiles.
- * @version 1.9.4
+ * @description Switch your display name, avatar, avatar decoration, nameplate, and status with saved presence profiles.
+ * @version 1.10.0
  */
 
 module.exports = class StatusThemeSwitcher {
     constructor() {
         this.pluginName = "StatusThemeSwitcher";
-        this.pluginVersion = "1.9.4";
+        this.pluginVersion = "1.10.0";
         this.statusGuardUnpatch = null;
         this.scheduledStatus = null;
         this.pendingStatusRequest = null;
@@ -57,6 +57,8 @@ module.exports = class StatusThemeSwitcher {
         this.hudMessageTimer = null;
         this.hudStylesElement = null;
         this.activeEditorElement = null;
+        this.ownedCollectibles = null;
+        this.ownedCollectiblesPromise = null;
 
         this.defaultSettings = {
             debugLogging: false,
@@ -65,6 +67,8 @@ module.exports = class StatusThemeSwitcher {
             showSyncHUD: true,
             syncAvatar: true,
             syncDisplayName: true,
+            syncAvatarDecoration: true,
+            syncNameplate: true,
             syncStatusMessage: true,
             customAfkMinutes: 10, // Matches Discord's usual auto-idle timing
             hudPosition: null, // { left: '...', top: '...' }
@@ -226,7 +230,7 @@ module.exports = class StatusThemeSwitcher {
         const number = value => typeof value === "number" && Number.isFinite(value) ? value : null;
         const fields = {};
         // Only retain known field names and machine codes; error prose can echo input.
-        for (const field of ["global_name", "avatar", "status", "custom_status"]) {
+        for (const field of ["global_name", "avatar", "avatar_decoration_sku_id", "nameplate_sku_id", "status", "custom_status"]) {
             const node = body.errors?.[field];
             if (!node) continue;
             const errors = [...(Array.isArray(node._errors) ? node._errors : []),
@@ -786,7 +790,7 @@ module.exports = class StatusThemeSwitcher {
         this.drainAutoSync();
     }
 
-    async apiRequest(HTTP, method, url, body, sync) {
+    async apiRequest(HTTP, method, url, body, sync, options = {}) {
         let response;
         try {
             response = await HTTP[method]({ url, ...(body ? { body } : {}), retries: 0, timeout: 15000 });
@@ -805,15 +809,19 @@ module.exports = class StatusThemeSwitcher {
             try { parsed = JSON.parse(payload); } catch { parsed = null; }
         }
         this.debugLog("API response", {
-            sync, route: url === "/users/@me" ? "account" : "settings", method,
+            sync,
+            route: url === "/users/@me" ? "account"
+                : url === "/users/@me/settings" ? "settings" : "collectibles",
+            method,
             httpStatus: typeof response?.status === "number" ? response.status : null,
             bodyType: typeof payload,
             jsonObject: !!parsed && typeof parsed === "object" && !Array.isArray(parsed),
+            jsonArray: Array.isArray(parsed),
             html: typeof payload === "string" && /^\s*(?:<!doctype html|<html)/i.test(payload)
         });
         const normalized = { status: response?.status, ok: response?.ok, body: parsed };
         this.checkResponse(response ? normalized : null);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        if (!parsed || typeof parsed !== "object" || (Array.isArray(parsed) && !options.allowArray)) {
             throw new Error("Discord returned an unexpected response instead of API data. Copy the debug logs.");
         }
         return normalized;
@@ -1069,6 +1077,128 @@ module.exports = class StatusThemeSwitcher {
         return this.lastAppliedAvatar.data !== profile.avatar;
     }
 
+    hasOwn(object, key) {
+        return Object.prototype.hasOwnProperty.call(object || {}, key);
+    }
+
+    normalizeSku(value) {
+        if (value === null || value === undefined) return null;
+        const text = String(value).trim();
+        return text || null;
+    }
+
+    getProfileCollectiblePreset(profile, field) {
+        // An absent field means "leave whatever Discord currently has".
+        // An explicit null (or blank value) means "clear this collectible".
+        if (!this.hasOwn(profile, field) || profile[field] === undefined) return undefined;
+        return this.normalizeSku(profile[field]);
+    }
+
+    getUserDecorationSku(user) {
+        return this.normalizeSku(
+            user?.avatarDecoration?.skuId
+            ?? user?.avatarDecoration?.sku_id
+            ?? user?.avatar_decoration_data?.sku_id
+            ?? user?.avatar_decoration_data?.skuId
+        );
+    }
+
+    getUserNameplateSku(user) {
+        return this.normalizeSku(
+            user?.collectibles?.nameplate?.sku_id
+            ?? user?.collectibles?.nameplate?.skuId
+            ?? user?.nameplate?.sku_id
+            ?? user?.nameplate?.skuId
+        );
+    }
+
+    extractOwnedCollectibles(products) {
+        const decorations = [];
+        const nameplates = [];
+        const seen = new Set();
+
+        const add = (bucket, type, skuValue, name, assets) => {
+            const sku = this.normalizeSku(skuValue);
+            if (!sku || seen.has(`${type}:${sku}`)) return;
+            seen.add(`${type}:${sku}`);
+            bucket.push({
+                sku,
+                name: String(name || `SKU ${sku}`),
+                assets: assets || null
+            });
+        };
+
+        const visit = product => {
+            if (!product || typeof product !== "object") return;
+            const expiry = product.expires_at ?? product.expiresAt;
+            const expiresAt = typeof expiry === "number"
+                ? (expiry < 1e12 ? expiry * 1000 : expiry)
+                : Date.parse(expiry || "");
+            if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return;
+
+            const type = Number(product.type);
+            const items = Array.isArray(product.items) ? product.items : [];
+            if (type === 0 || type === 2) {
+                const matching = items.find(item => Number(item?.type) === type
+                    && this.normalizeSku(item?.sku_id ?? item?.skuId));
+                const sku = matching?.sku_id ?? matching?.skuId ?? product.sku_id ?? product.skuId;
+                add(type === 0 ? decorations : nameplates, type, sku,
+                    product.name || matching?.label || matching?.name, matching?.assets || product.assets);
+            } else {
+                // Bundles and variant groups can contain collectible items directly.
+                for (const item of items) {
+                    const itemType = Number(item?.type);
+                    if (itemType !== 0 && itemType !== 2) continue;
+                    add(itemType === 0 ? decorations : nameplates, itemType,
+                        item?.sku_id ?? item?.skuId,
+                        product.name || item?.label || item?.name, item?.assets);
+                }
+            }
+
+            for (const key of ["bundled_products", "bundledProducts", "variants"]) {
+                if (Array.isArray(product[key])) {
+                    for (const nested of product[key]) visit(nested);
+                }
+            }
+        };
+
+        for (const product of Array.isArray(products) ? products : []) visit(product);
+        const byName = (a, b) => a.name.localeCompare(b.name);
+        decorations.sort(byName);
+        nameplates.sort(byName);
+        return { decorations, nameplates };
+    }
+
+    async loadOwnedCollectibles(force = false) {
+        if (this.ownedCollectibles && !force) return this.ownedCollectibles;
+        if (this.ownedCollectiblesPromise) return this.ownedCollectiblesPromise;
+        const { HTTP } = this.getModules();
+        if (!HTTP) throw new Error("Discord connection unavailable.");
+        const request = (async () => {
+            const response = await this.apiRequest(
+                HTTP, "get", "/users/@me/collectibles-purchases", null,
+                ++this.syncSequence, { allowArray: true }
+            );
+            const body = response.body;
+            const products = Array.isArray(body) ? body
+                : Array.isArray(body?.collectibles) ? body.collectibles
+                    : Array.isArray(body?.purchases) ? body.purchases : [];
+            const owned = this.extractOwnedCollectibles(products);
+            this.ownedCollectibles = owned;
+            this.debugLog("Owned collectibles loaded", {
+                decorations: owned.decorations.length,
+                nameplates: owned.nameplates.length
+            });
+            return owned;
+        })();
+        this.ownedCollectiblesPromise = request;
+        try {
+            return await request;
+        } finally {
+            if (this.ownedCollectiblesPromise === request) this.ownedCollectiblesPromise = null;
+        }
+    }
+
     getSyncCooldownSeconds() {
         // Only Discord-confirmed limits block requests. Local avatar history is
         // diagnostic data, not a prediction of Discord's current rate limits.
@@ -1076,16 +1206,21 @@ module.exports = class StatusThemeSwitcher {
     }
 
     profileSyncEnabled() {
-        return this.settings.syncDisplayName !== false || this.settings.syncAvatar !== false;
+        return this.settings.syncDisplayName !== false || this.settings.syncAvatar !== false
+            || this.settings.syncAvatarDecoration !== false || this.settings.syncNameplate !== false;
     }
 
     profileHasWrites(status) {
-        // A status whose preset has no name or avatar never writes the account,
-        // so the avatar cooldown must not block it.
+        // A status whose preset has no account fields never writes the account,
+        // so the profile cooldown must not block it.
         const profile = this.settings.profiles?.[status];
         if (!profile) return false;
         return (this.settings.syncDisplayName !== false && !!profile.displayName?.trim())
-            || (this.settings.syncAvatar !== false && !!profile.avatar);
+            || (this.settings.syncAvatar !== false && !!profile.avatar)
+            || (this.settings.syncAvatarDecoration !== false
+                && this.hasOwn(profile, "avatarDecorationSku") && profile.avatarDecorationSku !== undefined)
+            || (this.settings.syncNameplate !== false
+                && this.hasOwn(profile, "nameplateSku") && profile.nameplateSku !== undefined);
     }
 
     async executeFullSync(targetStatus, options = {}) {
@@ -1124,6 +1259,8 @@ module.exports = class StatusThemeSwitcher {
         this.debugLog("Sync started", {
             sync, status: targetStatus,
             hasName: !!profile.displayName?.trim(), hasAvatar: !!profile.avatar,
+            hasDecoration: this.getProfileCollectiblePreset(profile, "avatarDecorationSku") !== undefined,
+            hasNameplate: this.getProfileCollectiblePreset(profile, "nameplateSku") !== undefined,
             hasStatusText: !!profile.statusText?.trim()
         });
         const runToken = ++this.syncRunToken;
@@ -1174,16 +1311,38 @@ module.exports = class StatusThemeSwitcher {
             if (this.settings.syncDisplayName && name && name !== account.global_name) body.global_name = name;
             if (this.settings.syncAvatar && this.needsAvatarUpdate(profile, account)) body.avatar = profile.avatar;
 
+            // Collectible presets use the same account request as the name and
+            // avatar. An absent preset leaves the current item alone; null
+            // explicitly clears it. Only changed values are sent.
+            const decorationPreset = this.settings.syncAvatarDecoration !== false
+                ? this.getProfileCollectiblePreset(profile, "avatarDecorationSku") : undefined;
+            if (decorationPreset !== undefined && decorationPreset !== this.getUserDecorationSku(account)) {
+                body.avatar_decoration_sku_id = decorationPreset;
+            }
+            const nameplatePreset = this.settings.syncNameplate !== false
+                ? this.getProfileCollectiblePreset(profile, "nameplateSku") : undefined;
+            if (nameplatePreset !== undefined && nameplatePreset !== this.getUserNameplateSku(account)) {
+                body.nameplate_sku_id = nameplatePreset;
+            }
+
             if (Object.keys(body).length) {
-                // One account update avoids competing name/avatar requests.
-                this.debugLog("Account request", { sync, name: !!body.global_name, avatar: !!body.avatar });
+                // One account update avoids competing profile requests.
+                this.debugLog("Account request", {
+                    sync, name: !!body.global_name, avatar: !!body.avatar,
+                    decoration: this.hasOwn(body, "avatar_decoration_sku_id"),
+                    nameplate: this.hasOwn(body, "nameplate_sku_id")
+                });
                 const response = await this.apiRequest(HTTP, "patch", "/users/@me", body, sync);
                 const user = response.body;
                 this.debugLog("Account response", {
                     sync, httpStatus: typeof response.status === "number" ? response.status : null,
                     sameUser: !!user && user.id === currentUser.id,
                     nameMatches: body.global_name ? user?.global_name === body.global_name : null,
-                    avatarPresent: !!user?.avatar
+                    avatarPresent: !!user?.avatar,
+                    decorationMatches: this.hasOwn(body, "avatar_decoration_sku_id")
+                        ? this.getUserDecorationSku(user) === body.avatar_decoration_sku_id : null,
+                    nameplateMatches: this.hasOwn(body, "nameplate_sku_id")
+                        ? this.getUserNameplateSku(user) === body.nameplate_sku_id : null
                 });
                 if (!user || user.id !== currentUser.id) {
                     throw new Error("Discord did not confirm the profile change. Check your profile before retrying.");
@@ -1196,6 +1355,14 @@ module.exports = class StatusThemeSwitcher {
                 }
                 if (body.avatar && !user.avatar) {
                     this.debugLog("Avatar not confirmed", { sync });
+                }
+                if (this.hasOwn(body, "avatar_decoration_sku_id")
+                    && this.getUserDecorationSku(user) !== body.avatar_decoration_sku_id) {
+                    this.debugLog("Avatar decoration not confirmed", { sync });
+                }
+                if (this.hasOwn(body, "nameplate_sku_id")
+                    && this.getUserNameplateSku(user) !== body.nameplate_sku_id) {
+                    this.debugLog("Nameplate not confirmed", { sync });
                 }
                 accountUpdated = true;
                 this.lastHandledStatus = null;
@@ -1215,7 +1382,7 @@ module.exports = class StatusThemeSwitcher {
                 Dispatcher.dispatch({ type: "USER_UPDATE", user });
                 this.debugLog("Profile refreshed", { sync });
             } else {
-                this.debugLog("Account request skipped", { sync, reason: "no changed name or avatar" });
+                this.debugLog("Account request skipped", { sync, reason: "no changed account fields" });
             }
 
             if (!isCurrent()) return false;
@@ -1890,6 +2057,95 @@ module.exports = class StatusThemeSwitcher {
             : "Applies automatically for this status. Blank name keeps your name.";
     }
 
+    getCollectibleConfig(kind) {
+        return kind === "decoration"
+            ? {
+                field: "avatarDecorationSku",
+                list: "decorations",
+                label: "Avatar decoration",
+                clearLabel: "No decoration"
+            }
+            : {
+                field: "nameplateSku",
+                list: "nameplates",
+                label: "Nameplate",
+                clearLabel: "No nameplate"
+            };
+    }
+
+    getCurrentCollectibleSku(kind) {
+        try {
+            const user = this.getModules().UserStore?.getCurrentUser();
+            return kind === "decoration" ? this.getUserDecorationSku(user) : this.getUserNameplateSku(user);
+        } catch {
+            return null;
+        }
+    }
+
+    renderCollectibleSelect(select, kind, statusKey) {
+        const config = this.getCollectibleConfig(kind);
+        const profile = this.settings.profiles?.[statusKey] || {};
+        const own = this.hasOwn(profile, config.field) && profile[config.field] !== undefined;
+        const saved = own ? this.normalizeSku(profile[config.field]) : undefined;
+        const current = this.getCurrentCollectibleSku(kind);
+        const items = Array.isArray(this.ownedCollectibles?.[config.list])
+            ? this.ownedCollectibles[config.list] : [];
+        const options = [
+            { value: "__unset__", label: "Leave unchanged" },
+            { value: "__clear__", label: config.clearLabel }
+        ];
+        const seen = new Set(options.map(option => option.value));
+        for (const item of items) {
+            if (seen.has(item.sku)) continue;
+            seen.add(item.sku);
+            options.push({
+                value: item.sku,
+                label: `${item.name}${item.sku === current ? " (current)" : ""}`
+            });
+        }
+        if (current && !seen.has(current)) {
+            seen.add(current);
+            options.push({ value: current, label: `Current (${current})` });
+        }
+        if (saved && !seen.has(saved)) {
+            seen.add(saved);
+            options.push({ value: saved, label: `Saved (${saved})` });
+        }
+        select.innerHTML = options.map(option =>
+            `<option value="${this.escapeHTML(option.value)}">${this.escapeHTML(option.label)}</option>`).join("");
+        if (!own) select.value = "__unset__";
+        else if (saved === null) select.value = "__clear__";
+        else if (saved) select.value = saved;
+        else select.value = "__unset__";
+    }
+
+    updateCollectiblePreset(statusKey, field, value) {
+        const profile = this.settings.profiles?.[statusKey];
+        if (!profile) return;
+        if (value === "__unset__") delete profile[field];
+        else if (value === "__clear__") profile[field] = null;
+        else profile[field] = value;
+        this.profileSaved(statusKey);
+    }
+
+    openCollectibleEditor(statusKey, kind, select) {
+        const config = this.getCollectibleConfig(kind);
+        const profile = this.settings.profiles?.[statusKey];
+        if (!profile) return;
+        const currentValue = this.hasOwn(profile, config.field) ? profile[config.field] : "";
+        this.openTextEditor(`${config.label} SKU`, currentValue, 32, value => {
+            const sku = value.trim();
+            if (sku && !/^\d+$/.test(sku)) {
+                this.toast("Enter a numeric collectible SKU, or choose Leave unchanged.", { type: "error" });
+                return;
+            }
+            if (sku) profile[config.field] = sku;
+            else delete profile[config.field];
+            this.renderCollectibleSelect(select, kind, statusKey);
+            this.profileSaved(statusKey);
+        });
+    }
+
     getSettingsPanel() {
         const panel = document.createElement("div");
         panel.className = "sts-panel";
@@ -1919,6 +2175,11 @@ module.exports = class StatusThemeSwitcher {
                 .sts-label { font-size: 12px; font-weight: 600; color: #b9bbbe; margin-bottom: 4px; display: block; }
                 .sts-input { width: 100%; box-sizing: border-box; background: #1e1f22; border: 1px solid #1e1f22; border-radius: 4px; padding: 9px 10px; color: #f2f3f5; font-size: 13px; pointer-events: auto; user-select: text; cursor: text; }
                 .sts-input:focus { outline: 1px solid #5865f2; border-color: #5865f2; }
+                .sts-select { width: 100%; box-sizing: border-box; background: #1e1f22; border: 1px solid #1e1f22; border-radius: 4px; padding: 8px 9px; color: #f2f3f5; font-size: 12px; cursor: pointer; pointer-events: auto; }
+                .sts-select:focus { outline: 1px solid #5865f2; border-color: #5865f2; }
+                .sts-collectible-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
+                .sts-btn-small { padding: 5px 8px; font-size: 11px; }
+                .sts-btn:disabled { opacity: .6; cursor: default; }
                 .sts-avatar-wrapper { position: relative; width: 56px; height: 56px; }
                 .sts-pfp-preview { width: 50px; height: 50px; border-radius: 50%; object-fit: cover; position: absolute; top: 3px; left: 3px; background: #202225; border: 2px solid #5865f2; }
                 .sts-dec-preview { width: 56px; height: 56px; position: absolute; top: 0; left: 0; pointer-events: none; }
@@ -1977,6 +2238,20 @@ module.exports = class StatusThemeSwitcher {
                 </div>
                 <div class="sts-switch-row">
                     <div class="sts-switch-info">
+                        <div class="sts-switch-title">Avatar decoration</div>
+                        <div class="sts-switch-desc">Use each status profile's global avatar decoration.</div>
+                    </div>
+                    <input type="checkbox" id="sts-sync-decoration" ${this.settings.syncAvatarDecoration ? "checked" : ""}>
+                </div>
+                <div class="sts-switch-row">
+                    <div class="sts-switch-info">
+                        <div class="sts-switch-title">Nameplate</div>
+                        <div class="sts-switch-desc">Use each status profile's global nameplate.</div>
+                    </div>
+                    <input type="checkbox" id="sts-sync-nameplate" ${this.settings.syncNameplate ? "checked" : ""}>
+                </div>
+                <div class="sts-switch-row">
+                    <div class="sts-switch-info">
                         <div class="sts-switch-title">Status message</div>
                         <div class="sts-switch-desc">Use each status profile's custom status text.</div>
                     </div>
@@ -1985,9 +2260,11 @@ module.exports = class StatusThemeSwitcher {
             </div>
 
             <div class="sts-section" style="border-bottom: none;">
-                <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px;">
                     <div class="sts-title" style="margin-bottom: 0;">Profiles</div>
+                    <button type="button" class="sts-btn sts-btn-secondary" id="sts-refresh-collectibles">Refresh owned items</button>
                 </div>
+                <div class="sts-switch-desc" id="sts-collectibles-status" style="margin: 0 0 12px;">Owned decorations and nameplates load from Discord.</div>
                 <div class="sts-grid" id="sts-cards-container"></div>
             </div>
 
@@ -2058,6 +2335,8 @@ module.exports = class StatusThemeSwitcher {
         const featureToggles = [
             ["#sts-sync-avatar", "syncAvatar"],
             ["#sts-sync-name", "syncDisplayName"],
+            ["#sts-sync-decoration", "syncAvatarDecoration"],
+            ["#sts-sync-nameplate", "syncNameplate"],
             ["#sts-sync-status", "syncStatusMessage"]
         ];
         for (const [selector, key] of featureToggles) {
@@ -2075,6 +2354,7 @@ module.exports = class StatusThemeSwitcher {
         }
 
         const cardsContainer = panel.querySelector("#sts-cards-container");
+        const collectibleRefs = [];
         const statusConfigs = [
             { key: "online", label: "Online", color: "#3ba55c" },
             { key: "idle", label: "Idle / Away", color: "#faa81a" },
@@ -2105,6 +2385,22 @@ module.exports = class StatusThemeSwitcher {
                     <div class="sts-profile-field">
                         <span class="sts-profile-value sts-status-text ${prof.statusText ? "" : "sts-profile-empty"}">${this.escapeHTML(prof.statusText || "Not set")}</span>
                         <button type="button" class="sts-btn sts-edit-btn sts-edit-status">Edit</button>
+                    </div>
+                </div>
+
+                <div class="sts-input-group">
+                    <label class="sts-label" for="sts-decoration-${cfg.key}">Avatar decoration</label>
+                    <select class="sts-select sts-decoration-select" id="sts-decoration-${cfg.key}" aria-label="${cfg.label} avatar decoration preset"></select>
+                    <div class="sts-collectible-actions">
+                        <button type="button" class="sts-btn sts-btn-secondary sts-btn-small sts-decoration-custom" title="Enter a SKU from a decoration you own.">Custom SKU</button>
+                    </div>
+                </div>
+
+                <div class="sts-input-group">
+                    <label class="sts-label" for="sts-nameplate-${cfg.key}">Nameplate</label>
+                    <select class="sts-select sts-nameplate-select" id="sts-nameplate-${cfg.key}" aria-label="${cfg.label} nameplate preset"></select>
+                    <div class="sts-collectible-actions">
+                        <button type="button" class="sts-btn sts-btn-secondary sts-btn-small sts-nameplate-custom" title="Enter a SKU from a nameplate you own.">Custom SKU</button>
                     </div>
                 </div>
 
@@ -2146,6 +2442,28 @@ module.exports = class StatusThemeSwitcher {
                 });
             });
 
+            const decorationSelect = card.querySelector(".sts-decoration-select");
+            const nameplateSelect = card.querySelector(".sts-nameplate-select");
+            this.renderCollectibleSelect(decorationSelect, "decoration", cfg.key);
+            this.renderCollectibleSelect(nameplateSelect, "nameplate", cfg.key);
+            collectibleRefs.push(
+                { select: decorationSelect, kind: "decoration", statusKey: cfg.key },
+                { select: nameplateSelect, kind: "nameplate", statusKey: cfg.key }
+            );
+
+            decorationSelect.addEventListener("change", () => {
+                this.updateCollectiblePreset(cfg.key, "avatarDecorationSku", decorationSelect.value);
+                this.renderCollectibleSelect(decorationSelect, "decoration", cfg.key);
+            });
+            nameplateSelect.addEventListener("change", () => {
+                this.updateCollectiblePreset(cfg.key, "nameplateSku", nameplateSelect.value);
+                this.renderCollectibleSelect(nameplateSelect, "nameplate", cfg.key);
+            });
+            card.querySelector(".sts-decoration-custom").addEventListener("click", () =>
+                this.openCollectibleEditor(cfg.key, "decoration", decorationSelect));
+            card.querySelector(".sts-nameplate-custom").addEventListener("click", () =>
+                this.openCollectibleEditor(cfg.key, "nameplate", nameplateSelect));
+
             const fileInput = card.querySelector(".sts-file-input");
             const chooseBtn = card.querySelector(".sts-btn-choose");
             const removeBtn = card.querySelector(".sts-btn-remove");
@@ -2174,6 +2492,50 @@ module.exports = class StatusThemeSwitcher {
 
             cardsContainer.appendChild(card);
         });
+
+        const collectiblesStatus = panel.querySelector("#sts-collectibles-status");
+        const refreshCollectibles = panel.querySelector("#sts-refresh-collectibles");
+        let loadingCollectibles = false;
+        const describeOwned = owned => {
+            const decorationCount = owned?.decorations?.length || 0;
+            const nameplateCount = owned?.nameplates?.length || 0;
+            if (!decorationCount && !nameplateCount) {
+                return "No owned decorations or nameplates were returned. Choose Current or enter a Custom SKU.";
+            }
+            return `Loaded ${decorationCount} decoration${decorationCount === 1 ? "" : "s"} and `
+                + `${nameplateCount} nameplate${nameplateCount === 1 ? "" : "s"}.`;
+        };
+        const refreshCollectibleOptions = () => {
+            for (const ref of collectibleRefs) {
+                this.renderCollectibleSelect(ref.select, ref.kind, ref.statusKey);
+            }
+        };
+        const loadOwned = async force => {
+            if (loadingCollectibles) return;
+            if (!force && this.ownedCollectibles) {
+                collectiblesStatus.textContent = describeOwned(this.ownedCollectibles);
+                refreshCollectibleOptions();
+                return;
+            }
+            loadingCollectibles = true;
+            refreshCollectibles.disabled = true;
+            refreshCollectibles.textContent = "Loading…";
+            collectiblesStatus.textContent = "Loading owned decorations and nameplates from Discord…";
+            try {
+                const owned = await this.loadOwnedCollectibles(force);
+                collectiblesStatus.textContent = describeOwned(owned);
+                refreshCollectibleOptions();
+            } catch (error) {
+                collectiblesStatus.textContent = "Could not load owned items. Choose Current or enter a Custom SKU.";
+                this.debugLog("Owned collectibles unavailable", this.getErrorDiagnostics(error));
+            } finally {
+                loadingCollectibles = false;
+                refreshCollectibles.disabled = false;
+                refreshCollectibles.textContent = "Refresh owned items";
+            }
+        };
+        refreshCollectibles.addEventListener("click", () => void loadOwned(true));
+        void loadOwned(false);
 
         return panel;
     }

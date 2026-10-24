@@ -28,6 +28,20 @@ function fixture({ responseFormat = "object", get, patch } = {}) {
             if (req.url === "/users/@me") {
                 if (req.body.global_name) account.global_name = req.body.global_name;
                 if (req.body.avatar) account.avatar = `hash-${req.body.avatar}`;
+                if (Object.hasOwn(req.body, "avatar_decoration_sku_id")) {
+                    if (req.body.avatar_decoration_sku_id) {
+                        account.avatar_decoration_data = { sku_id: req.body.avatar_decoration_sku_id };
+                    } else {
+                        delete account.avatar_decoration_data;
+                    }
+                }
+                if (Object.hasOwn(req.body, "nameplate_sku_id")) {
+                    if (req.body.nameplate_sku_id) {
+                        account.collectibles = { ...(account.collectibles || {}), nameplate: { sku_id: req.body.nameplate_sku_id } };
+                    } else {
+                        delete account.collectibles?.nameplate;
+                    }
+                }
                 return wrap({ ...account });
             }
             return wrap(req.body);
@@ -390,6 +404,152 @@ test("feature toggles can skip the avatar, name, or status message independently
     assert.equal(await textOff.plugin.executeFullSync("idle"), true);
     const textPatch = textOff.requests.find(request => request.url === "/users/@me/settings");
     assert.deepEqual(textPatch.body, { status: "idle" }, "the status message is left untouched");
+});
+
+test("global avatar decoration and nameplate presets ride the account update", async () => {
+    const f = fixture();
+    f.account.avatar_decoration_data = { sku_id: "old-decoration" };
+    f.account.collectibles = { nameplate: { sku_id: "old-nameplate" } };
+    f.plugin.settings.profiles.idle.displayName = "";
+    f.plugin.settings.profiles.idle.avatar = null;
+    f.plugin.settings.profiles.idle.avatarDecorationSku = "new-decoration";
+    f.plugin.settings.profiles.idle.nameplateSku = "new-nameplate";
+
+    assert.equal(await f.plugin.executeFullSync("idle"), true);
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch.body.avatar_decoration_sku_id, "new-decoration");
+    assert.equal(accountPatch.body.nameplate_sku_id, "new-nameplate");
+    assert.equal(f.account.avatar_decoration_data.sku_id, "new-decoration");
+    assert.equal(f.account.collectibles.nameplate.sku_id, "new-nameplate");
+    assert.equal(f.plugin.avatarHistory.length, 0, "collectibles are not avatar uploads");
+});
+
+test("collectible presets already current are omitted from the account update", async () => {
+    const f = fixture();
+    f.account.avatar_decoration_data = { sku_id: "same-decoration" };
+    f.plugin.settings.profiles.idle = {
+        displayName: "", avatar: null, statusText: "idle text",
+        avatarDecorationSku: "same-decoration", nameplateSku: null
+    };
+
+    assert.equal(await f.plugin.executeFullSync("idle"), true);
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch, undefined, "an unchanged collectible must not cause a profile write");
+    assert.equal(f.requests.at(-1).body.status, "idle");
+});
+
+test("explicit collectible nulls clear the current decoration and nameplate", async () => {
+    const f = fixture();
+    f.account.avatar_decoration_data = { sku_id: "old-decoration" };
+    f.account.collectibles = { nameplate: { sku_id: "old-nameplate" } };
+    f.plugin.settings.profiles.idle.avatarDecorationSku = null;
+    f.plugin.settings.profiles.idle.nameplateSku = null;
+
+    assert.equal(await f.plugin.executeFullSync("idle"), true);
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch.body.avatar_decoration_sku_id, null);
+    assert.equal(accountPatch.body.nameplate_sku_id, null);
+    assert.equal(f.account.avatar_decoration_data, undefined);
+    assert.equal(f.account.collectibles.nameplate, undefined);
+});
+
+test("collectible feature toggles can skip decorations or nameplates independently", async () => {
+    const decorationOff = fixture();
+    decorationOff.plugin.settings.syncAvatarDecoration = false;
+    decorationOff.plugin.settings.profiles.idle.avatarDecorationSku = "decoration";
+    decorationOff.plugin.settings.profiles.idle.nameplateSku = "nameplate";
+    assert.equal(await decorationOff.plugin.executeFullSync("idle"), true);
+    const decorationOffPatch = decorationOff.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert(!("avatar_decoration_sku_id" in decorationOffPatch.body));
+    assert.equal(decorationOffPatch.body.nameplate_sku_id, "nameplate");
+
+    const nameplateOff = fixture();
+    nameplateOff.plugin.settings.syncNameplate = false;
+    nameplateOff.plugin.settings.profiles.idle.avatarDecorationSku = "decoration";
+    nameplateOff.plugin.settings.profiles.idle.nameplateSku = "nameplate";
+    assert.equal(await nameplateOff.plugin.executeFullSync("idle"), true);
+    const nameplateOffPatch = nameplateOff.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(nameplateOffPatch.body.avatar_decoration_sku_id, "decoration");
+    assert(!("nameplate_sku_id" in nameplateOffPatch.body));
+});
+
+test("collectible presets count as profile writes for cooldown protection", () => {
+    const f = fixture();
+    f.plugin.settings.syncDisplayName = false;
+    f.plugin.settings.syncAvatar = false;
+    f.plugin.settings.profiles.online = {
+        displayName: "", avatar: null, statusText: "", avatarDecorationSku: "decoration"
+    };
+    assert.equal(f.plugin.profileHasWrites("online"), true);
+    f.plugin.settings.profiles.online = { displayName: "", avatar: null, statusText: "", nameplateSku: null };
+    assert.equal(f.plugin.profileHasWrites("online"), true);
+    f.plugin.settings.profiles.online = { displayName: "", avatar: null, statusText: "" };
+    assert.equal(f.plugin.profileHasWrites("online"), false);
+});
+
+test("owned collectibles load from Discord and flatten bundles", async () => {
+    const products = [
+        { sku_id: "111", type: 0, name: "Star", items: [{ type: 0, sku_id: "111", label: "Star" }] },
+        { sku_id: "222", type: 2, name: "Crimson", items: [{ type: 2, sku_id: "222" }] },
+        {
+            sku_id: "333", type: 1000, name: "Bundle",
+            bundled_products: [
+                { sku_id: "444", type: 0, name: "Moon" },
+                { sku_id: "555", type: 2, name: "Gold" }
+            ]
+        },
+        { sku_id: "111", type: 0, name: "Duplicate" },
+        { sku_id: "666", type: 0, name: "Expired", expires_at: "2000-01-01T00:00:00.000Z" }
+    ];
+    const f = fixture({ get: request => request.url === "/users/@me/collectibles-purchases"
+        ? { status: 200, ok: true, body: products }
+        : { status: 200, ok: true, body: { ...f.account } } });
+
+    const owned = await f.plugin.loadOwnedCollectibles(true);
+    assert.deepEqual(owned.decorations.map(item => item.sku).sort(), ["111", "444"]);
+    assert.deepEqual(owned.nameplates.map(item => item.sku).sort(), ["222", "555"]);
+    assert.equal(f.requests[0].url, "/users/@me/collectibles-purchases");
+    assert.equal(f.requests[0].method, "get");
+});
+
+test("collectible pickers represent unset, clear, saved, and current states", () => {
+    const f = fixture();
+    f.account.avatar_decoration_data = { sku_id: "333" };
+    f.account.collectibles = { nameplate: { sku_id: "444" } };
+    f.plugin.ownedCollectibles = {
+        decorations: [{ sku: "111", name: "Star" }],
+        nameplates: []
+    };
+    const select = { innerHTML: "", value: "" };
+
+    f.plugin.renderCollectibleSelect(select, "decoration", "online");
+    assert.equal(select.value, "__unset__");
+    assert.match(select.innerHTML, /Leave unchanged/);
+    assert.match(select.innerHTML, /Star/);
+    assert.match(select.innerHTML, /Current \(333\)/);
+
+    f.plugin.settings.profiles.online.avatarDecorationSku = undefined;
+    f.plugin.renderCollectibleSelect(select, "decoration", "online");
+    assert.equal(select.value, "__unset__");
+
+    f.plugin.settings.profiles.online.avatarDecorationSku = null;
+    f.plugin.renderCollectibleSelect(select, "decoration", "online");
+    assert.equal(select.value, "__clear__");
+
+    f.plugin.settings.profiles.online.avatarDecorationSku = "222";
+    f.plugin.renderCollectibleSelect(select, "decoration", "online");
+    assert.equal(select.value, "222");
+    assert.match(select.innerHTML, /Saved \(222\)/);
+
+    f.plugin.settings.profiles.online.avatarDecorationSku = "111";
+    f.plugin.renderCollectibleSelect(select, "decoration", "online");
+    assert.equal(select.value, "111");
+    assert.doesNotMatch(select.innerHTML, /Saved \(111\)/);
+
+    const nameplateSelect = { innerHTML: "", value: "" };
+    f.plugin.renderCollectibleSelect(nameplateSelect, "nameplate", "online");
+    assert.equal(nameplateSelect.value, "__unset__");
+    assert.match(nameplateSelect.innerHTML, /Current \(444\)/);
 });
 
 test("Invisible interrupts a pending normal status change", async () => {
