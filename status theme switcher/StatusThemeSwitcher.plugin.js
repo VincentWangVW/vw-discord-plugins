@@ -433,7 +433,7 @@ module.exports = class StatusThemeSwitcher {
                     return Promise.resolve();
                 }
                 // The newest explicit choice wins. Apply the status now; only
-                // the name/avatar profile has to wait for Discord's limit.
+                // the profile has to wait for Discord's limit.
                 this.cancelScheduledStatus();
                 this.pendingStatusRequest = null;
                 this.pendingStatusOnly = null;
@@ -660,7 +660,7 @@ module.exports = class StatusThemeSwitcher {
             // Keep the copy short and rounded; the button carries the exact time.
             const minutes = Math.max(1, Math.round(seconds / 60));
             message.textContent = seconds > 0
-                ? `Your status is applied. Discord is limiting name/avatar changes, so the profile will catch up in about ${minutes} minute${minutes === 1 ? "" : "s"}.`
+                ? `Your status is applied. Discord is limiting profile changes, so the profile will catch up in about ${minutes} minute${minutes === 1 ? "" : "s"}.`
                 : `Profile ready to sync to ${names[target]}.`;
             schedule.textContent = seconds > 0
                 ? `Change in ${formatCountdown(seconds)}`
@@ -725,9 +725,9 @@ module.exports = class StatusThemeSwitcher {
         this.armStatusEchoGuard(status, baseStatus);
         this.debugLog("Status-only bypass requested", { status });
         // Status-only changes go directly to the settings endpoint without
-        // touching the profile (name/avatar). Discord allows status updates
-        // even while name/avatar remains rate-limited. Keep the per-status
-        // custom text in sync at the same time.
+        // touching the profile. Discord allows status updates even while the
+        // profile remains rate-limited. Keep the per-status custom text in
+        // sync at the same time.
         const body = { status };
         const profile = this.settings.profiles?.[status];
         if (this.settings.syncStatusMessage && profile) {
@@ -745,7 +745,7 @@ module.exports = class StatusThemeSwitcher {
                     return;
                 }
                 // The profile for this status is still pending, so keep the
-                // "handled" marker clear until the name/avatar catch up.
+                // "handled" marker clear until the profile catches up.
                 this.lastHandledStatus = null;
                 this.hudDismissedStatus = null;
                 this.debugLog("Status-only bypass succeeded", { status });
@@ -1442,8 +1442,8 @@ module.exports = class StatusThemeSwitcher {
             const details = this.describeSyncError(error);
             const limited = this.serverCooldownUntil > Date.now();
             const retryable = this.isRetryableSyncError(error);
-            // The account (name/avatar) already changed. Let the status follow,
-            // otherwise the profile and presence disagree until the next sync.
+            // The account already changed. Let the status follow, otherwise the
+            // profile and presence disagree until the next sync.
             let statusApplied = presenceApplied;
             if (!presenceApplied && accountUpdated && options.applyPresence && stage !== "presence" && this.desiredStatus === targetStatus) {
                 try {
@@ -1456,7 +1456,7 @@ module.exports = class StatusThemeSwitcher {
                 }
             }
             // A user-requested or scheduled change must not be lost because a
-            // name/avatar request failed. Cooldowns are the exception: keep the
+            // profile request failed. Cooldowns are the exception: keep the
             // status and profile together and let the dialog/schedule handle it.
             if (!statusApplied && !limited && this.desiredStatus === targetStatus
                 && stage !== "presence" && (options.userRequested || options.scheduled)) {
@@ -1497,8 +1497,8 @@ module.exports = class StatusThemeSwitcher {
                 return false;
             }
             if (options.userRequested && this.desiredStatus === targetStatus && limited) {
-                // The profile hit Discord's name/avatar limit. Never drop the
-                // user's status choice: queue the status-only write so it is
+                // The profile hit Discord's limit. Never drop the user's status
+                // choice: queue the status-only write so it is
                 // applied as soon as this sync unwinds, and let the profile
                 // catch up when Discord allows it.
                 this.desiredStatus = targetStatus;
