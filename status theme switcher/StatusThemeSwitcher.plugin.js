@@ -2500,7 +2500,7 @@ module.exports = class StatusThemeSwitcher {
             const decorationCount = owned?.decorations?.length || 0;
             const nameplateCount = owned?.nameplates?.length || 0;
             if (!decorationCount && !nameplateCount) {
-                return "No owned decorations or nameplates were returned. Choose Current or enter a Custom SKU.";
+                return "No owned decorations or nameplates were returned. Choose Current if available or enter a Custom SKU.";
             }
             return `Loaded ${decorationCount} decoration${decorationCount === 1 ? "" : "s"} and `
                 + `${nameplateCount} nameplate${nameplateCount === 1 ? "" : "s"}.`;
@@ -2526,7 +2526,7 @@ module.exports = class StatusThemeSwitcher {
                 collectiblesStatus.textContent = describeOwned(owned);
                 refreshCollectibleOptions();
             } catch (error) {
-                collectiblesStatus.textContent = "Could not load owned items. Choose Current or enter a Custom SKU.";
+                collectiblesStatus.textContent = "Could not load owned items. Choose Current if available or enter a Custom SKU.";
                 this.debugLog("Owned collectibles unavailable", this.getErrorDiagnostics(error));
             } finally {
                 loadingCollectibles = false;
