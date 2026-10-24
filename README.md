@@ -1,6 +1,8 @@
-# Discord Plugins
+# VW's Discord Plugins
 
 BetterDiscord plugins by [VincentWangVW](https://github.com/VincentWangVW).
+
+This is the single repository for all of my BetterDiscord plugins. Each plugin lives in its own folder with its own README and installation notes.
 
 ## Plugins
 
