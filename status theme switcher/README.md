@@ -11,6 +11,7 @@ A BetterDiscord plugin that automatically matches your display name, avatar, ava
 ## Use
 
 - **Automatic profiles** is on by default, including when upgrading from 1.7.2. Your profile follows your current status without pressing Sync now. Turn it off if you prefer the manual prompt.
+- **Set Invisible on close** is on by default. When closing Discord, the plugin sets your status to **Invisible** and applies your Invisible profile (respecting active cooldowns without opening popups) before the window finishes closing.
 - **Idle AFK after** defaults to 10 minutes. Change it in settings if you prefer a different delay.
 - Use **Edit** for a profile’s display name or status message, and **Choose image** for its avatar. Edits to the current profile apply automatically; other presets apply when you switch to that status. In manual mode, close settings and choose **Sync now** after saving.
 - **Apply per status** lets each part be toggled independently: **Profile picture**, **Display name**, **Avatar decoration**, **Nameplate**, and **Status message**. Turning one on applies it to the current status in automatic mode (or on the next sync in manual mode); turning it off leaves that part of your Discord profile alone. With every profile field off or unset, the plugin skips the account write entirely, so there is no profile cooldown to wait for.

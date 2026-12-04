@@ -2,14 +2,15 @@
  * @name StatusThemeSwitcher
  * @author vw
  * @description Switch your display name, avatar, avatar decoration, nameplate, and status with saved presence profiles.
- * @version 1.10.0
+ * @version 1.11.0
  */
 
 module.exports = class StatusThemeSwitcher {
     constructor() {
         this.pluginName = "StatusThemeSwitcher";
-        this.pluginVersion = "1.10.0";
+        this.pluginVersion = "1.11.0";
         this.statusGuardUnpatch = null;
+        this.closeGuardUnpatch = null;
         this.scheduledStatus = null;
         this.pendingStatusRequest = null;
         this.pendingStatusOnly = null;
@@ -23,6 +24,11 @@ module.exports = class StatusThemeSwitcher {
         this.httpModule = null;
         this.modules = null;
         this.stopped = false;
+        this.closingApp = false;
+        this.closePromise = null;
+        this.recentReloadTs = 0;
+        this.boundBeforeUnload = null;
+        this.boundReloadKeydown = null;
         this.syncGeneration = 0;
         this.pendingAutoSync = null;
         this.desiredStatus = null;
@@ -64,6 +70,7 @@ module.exports = class StatusThemeSwitcher {
             debugLogging: false,
             manualSyncMode: false,
             automaticSyncMigration: 1,
+            invisibleOnClose: true,
             showSyncHUD: true,
             syncAvatar: true,
             syncDisplayName: true,
@@ -102,6 +109,9 @@ module.exports = class StatusThemeSwitcher {
 
     start() {
         this.stopped = false;
+        this.closingApp = false;
+        this.closePromise = null;
+        this.recentReloadTs = 0;
         this.syncGeneration++;
         this.syncRunToken++;
         this.syncInProgress = false;
@@ -119,21 +129,30 @@ module.exports = class StatusThemeSwitcher {
         this.httpModule = null;
         this.modules = null;
         this.loadSettings();
-        const appliedAvatar = BdApi.Data.load(this.pluginName, "lastAppliedAvatar");
-        if (appliedAvatar && appliedAvatar.userId && appliedAvatar.hash) {
-            this.lastAppliedAvatar = appliedAvatar;
+        try {
+            const appliedAvatar = BdApi.Data.load(this.pluginName, "lastAppliedAvatar");
+            if (appliedAvatar && appliedAvatar.userId && appliedAvatar.hash) {
+                this.lastAppliedAvatar = appliedAvatar;
+            }
+        } catch {
+            this.lastAppliedAvatar = null;
         }
         this.debugLog("Plugin started");
         this.logModuleAvailability();
         this.bindEvents();
         this.installStatusGuard(true);
+        this.installCloseGuard();
         this.bindActivityListeners();
-        this.onDetectedStatusEvent(this.lastObservedStatus, "Startup", { force: true });
+        if (this.lastObservedStatus) {
+            this.onDetectedStatusEvent(this.lastObservedStatus, "Startup", { force: true });
+        }
         console.log(`[${this.pluginName}] Started.`);
     }
 
     stop() {
         this.stopped = true;
+        this.closingApp = false;
+        this.closePromise = null;
         this.syncGeneration++;
         this.syncRunToken++;
         this.syncInProgress = false;
@@ -147,6 +166,7 @@ module.exports = class StatusThemeSwitcher {
         this.closeCooldownDialog();
         this.statusGuardUnpatch?.();
         this.statusGuardUnpatch = null;
+        this.uninstallCloseGuard();
         this.debugLog("Plugin stopped");
         this.debugLogView = null;
         this.unbindEvents();
@@ -164,6 +184,8 @@ module.exports = class StatusThemeSwitcher {
         this.hudStylesElement = null;
         this.activeEditorElement?.remove();
         this.activeEditorElement = null;
+        this.ownedCollectibles = null;
+        this.ownedCollectiblesPromise = null;
         this.httpModule = null;
         this.modules = null;
         console.log(`[${this.pluginName}] Stopped.`);
@@ -350,14 +372,22 @@ module.exports = class StatusThemeSwitcher {
         return this.httpModule;
     }
 
+    getUserSettingsModule() {
+        try {
+            return BdApi.Webpack.getModule(value =>
+                value?.ProtoClass?.typeName?.endsWith(".PreloadedUserSettings")
+                && typeof value.updateAsync === "function" && typeof value.getCurrentValue === "function",
+            { searchExports: true }) || null;
+        } catch {
+            return null;
+        }
+    }
+
     installStatusGuard(warn = false) {
         if (this.statusGuardUnpatch || this.stopped) return;
         // This is the action used by Discord's local status setting, before it
         // changes the store or sends settings to the server.
-        const settings = BdApi.Webpack.getModule(value =>
-            value?.ProtoClass?.typeName?.endsWith(".PreloadedUserSettings")
-            && typeof value.updateAsync === "function" && typeof value.getCurrentValue === "function",
-        { searchExports: true });
+        const settings = this.getUserSettingsModule();
         if (settings && BdApi.Patcher?.instead) {
             this.statusGuardUnpatch = BdApi.Patcher.instead(this.pluginName, settings, "updateAsync",
                 (context, args, original) => this.guardStatusUpdate(settings, context, args, original));
@@ -367,6 +397,177 @@ module.exports = class StatusThemeSwitcher {
             this.debugLog("Status guard unavailable");
             this.toast("Status protection unavailable. Profile cooldowns still apply; copy debug logs if this persists.", { type: "error" });
         }
+    }
+
+    installCloseGuard() {
+        if (this.stopped) return;
+        if (!this.closeGuardUnpatch && typeof DiscordNative !== "undefined"
+            && DiscordNative?.window && typeof DiscordNative.window.close === "function"
+            && BdApi?.Patcher?.instead) {
+            try {
+                this.closeGuardUnpatch = BdApi.Patcher.instead(this.pluginName, DiscordNative.window, "close",
+                    (context, args, original) => this.handleWindowClose(context, args, original));
+                if (this.closeGuardUnpatch) this.debugLog("Close guard installed");
+            } catch (error) {
+                this.debugLog("Close guard unavailable", this.getErrorDiagnostics(error));
+            }
+        }
+        if (!this.boundReloadKeydown && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+            this.boundReloadKeydown = event => {
+                if ((event.metaKey || event.ctrlKey) && typeof event.key === "string" && event.key.toLowerCase() === "r") {
+                    this.recentReloadTs = Date.now();
+                } else if (event.key === "F5") {
+                    this.recentReloadTs = Date.now();
+                }
+            };
+            window.addEventListener("keydown", this.boundReloadKeydown, { passive: true });
+        }
+        if (!this.boundBeforeUnload && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+            this.boundBeforeUnload = () => {
+                if (this.stopped || !this.settings.invisibleOnClose || this.closingApp) return;
+                if (Date.now() - this.recentReloadTs < 1500) return;
+                this.closingApp = true;
+                void this.applyInvisibleOnClose({ fireAndForget: true });
+            };
+            window.addEventListener("beforeunload", this.boundBeforeUnload);
+        }
+    }
+
+    uninstallCloseGuard() {
+        try {
+            this.closeGuardUnpatch?.();
+        } catch {
+            // Best-effort unpatch on plugin stop.
+        }
+        this.closeGuardUnpatch = null;
+        if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+            if (this.boundBeforeUnload) window.removeEventListener("beforeunload", this.boundBeforeUnload);
+            if (this.boundReloadKeydown) window.removeEventListener("keydown", this.boundReloadKeydown);
+        }
+        this.boundBeforeUnload = null;
+        this.boundReloadKeydown = null;
+    }
+
+    handleWindowClose(context, args, original) {
+        const closeNow = () => original.apply(context, args);
+        if (this.stopped || !this.settings.invisibleOnClose) return closeNow();
+        if (this.closingApp) return this.closePromise || undefined;
+        if (!this.needsInvisibleOnClose()) return closeNow();
+
+        this.closingApp = true;
+        const closeAttempt = Promise.resolve()
+            .then(() => this.applyInvisibleOnClose({ timeoutMs: 2500 }))
+            .catch(error => {
+                this.debugLog("Invisible on close failed", this.getErrorDiagnostics(error));
+            })
+            .then(() => closeNow())
+            .finally(() => {
+                this.closingApp = false;
+                if (this.closePromise === closeAttempt) this.closePromise = null;
+            });
+        this.closePromise = closeAttempt;
+        return closeAttempt;
+    }
+
+    needsInvisibleOnClose() {
+        const currentStatus = this.getCurrentStatus();
+        const needsStatus = currentStatus !== "invisible";
+        const needsProfile = this.profileSyncEnabled()
+            && this.profileHasWrites("invisible")
+            && this.getSyncCooldownSeconds("invisible") === 0
+            && this.lastHandledStatus !== "invisible";
+        const needsStatusText = this.settings.syncStatusMessage !== false
+            && this.lastHandledStatus !== "invisible";
+        return needsStatus || needsProfile || needsStatusText;
+    }
+
+    async applyInvisibleOnClose({ timeoutMs = 2500, fireAndForget = false } = {}) {
+        if (!this.settings.invisibleOnClose || !this.needsInvisibleOnClose()) return;
+
+        // Supersede any in-flight syncs, timers, or open dialogs cleanly.
+        this.syncGeneration++;
+        this.pendingAutoSync = null;
+        this.pendingStatusRequest = null;
+        this.pendingStatusOnly = null;
+        this.cancelScheduledStatus();
+        this.closeCooldownDialog();
+        this.hideSyncHUD();
+        this.desiredStatus = "invisible";
+
+        const { HTTP, UserStore, Dispatcher } = this.getModules();
+        const currentUser = UserStore?.getCurrentUser();
+        const profile = this.settings.profiles?.invisible;
+        const tasks = [];
+
+        if (profile && HTTP && currentUser && this.profileSyncEnabled()
+            && this.profileHasWrites("invisible")
+            && this.getSyncCooldownSeconds("invisible") === 0
+            && this.lastHandledStatus !== "invisible") {
+            const accountBody = this.buildAccountPatchBody(profile, currentUser);
+            if (Object.keys(accountBody).length) {
+                const requestTimeout = Math.max(500, timeoutMs - 200);
+                tasks.push(
+                    HTTP.patch({ url: "/users/@me", body: accountBody, retries: 0, timeout: requestTimeout })
+                        .then(response => {
+                            const raw = response?.body ?? response?.text;
+                            let user = raw;
+                            if (typeof raw === "string") {
+                                try { user = JSON.parse(raw); } catch { user = null; }
+                            }
+                            if (!user || user.id !== currentUser.id) return;
+                            if (accountBody.avatar && user.avatar) {
+                                this.recordAvatarChange();
+                                this.saveLastAppliedAvatar(user.id, accountBody.avatar, user.avatar);
+                            }
+                            Dispatcher?.dispatch?.({ type: "USER_UPDATE", user });
+                        })
+                        .catch(error => {
+                            this.debugLog("Close profile update skipped", this.getErrorDiagnostics(error));
+                        })
+                );
+            }
+        }
+
+        const settingsModule = this.getUserSettingsModule();
+        if (settingsModule && typeof settingsModule.updateAsync === "function") {
+            try {
+                tasks.push(Promise.resolve(settingsModule.updateAsync("status", draft => {
+                    if (!draft || typeof draft !== "object") return;
+                    draft.status = { ...(draft.status || {}), value: "invisible" };
+                })).catch(() => {}));
+            } catch {
+                // Continue with direct settings API update below.
+            }
+        }
+
+        if (HTTP) {
+            const settingsBody = { status: "invisible" };
+            if (this.settings.syncStatusMessage && profile) {
+                settingsBody.custom_status = this.buildCustomStatusPayload(profile);
+            }
+            const requestTimeout = Math.max(500, timeoutMs - 200);
+            tasks.push(
+                HTTP.patch({ url: "/users/@me/settings", body: settingsBody, retries: 0, timeout: requestTimeout })
+                    .then(() => {
+                        this.lastObservedStatus = "invisible";
+                        this.lastHandledStatus = "invisible";
+                    })
+                    .catch(error => {
+                        this.debugLog("Close status update skipped", this.getErrorDiagnostics(error));
+                    })
+            );
+        }
+
+        if (!tasks.length || fireAndForget) return;
+
+        let timer = null;
+        await Promise.race([
+            Promise.allSettled(tasks),
+            new Promise(resolve => {
+                timer = setTimeout(resolve, timeoutMs);
+            })
+        ]);
+        if (timer) clearTimeout(timer);
     }
 
     sameSettingValue(left, right) {
@@ -380,7 +581,7 @@ module.exports = class StatusThemeSwitcher {
     guardStatusUpdate(settings, context, args, original) {
         const callOriginal = nextArgs => original.apply(context, nextArgs);
         try {
-            if (this.stopped || args[0] !== "status" || typeof args[1] !== "function") return callOriginal(args);
+            if (this.stopped || this.closingApp || args[0] !== "status" || typeof args[1] !== "function") return callOriginal(args);
             const current = settings.getCurrentValue()?.status;
             if (!current || typeof current !== "object") {
                 this.debugLog("Status guard skipped", { reason: "status settings unavailable" });
@@ -660,7 +861,9 @@ module.exports = class StatusThemeSwitcher {
             // Keep the copy short and rounded; the button carries the exact time.
             const minutes = Math.max(1, Math.round(seconds / 60));
             message.textContent = seconds > 0
-                ? `Your status is applied. Discord is limiting profile changes, so the profile will catch up in about ${minutes} minute${minutes === 1 ? "" : "s"}.`
+                ? (this.settings.manualSyncMode
+                    ? `Your status is applied. Discord is limiting profile changes for about ${minutes} minute${minutes === 1 ? "" : "s"}. Schedule catch-up below or use Sync now later.`
+                    : `Your status is applied. Discord is limiting profile changes, so the profile will catch up in about ${minutes} minute${minutes === 1 ? "" : "s"}.`)
                 : `Profile ready to sync to ${names[target]}.`;
             schedule.textContent = seconds > 0
                 ? `Change in ${formatCountdown(seconds)}`
@@ -731,10 +934,7 @@ module.exports = class StatusThemeSwitcher {
         const body = { status };
         const profile = this.settings.profiles?.[status];
         if (this.settings.syncStatusMessage && profile) {
-            const text = profile.statusText?.trim();
-            body.custom_status = text
-                ? { text, emoji_name: null, emoji_id: null, expires_at: null }
-                : null;
+            body.custom_status = this.buildCustomStatusPayload(profile);
         }
         void this.apiRequest(HTTP, "patch", "/users/@me/settings", body, ++this.syncSequence)
             .then(() => {
@@ -874,7 +1074,7 @@ module.exports = class StatusThemeSwitcher {
         const currentUser = UserStore?.getCurrentUser();
         this.lastObservedStatus = currentUser && PresenceStore?.getStatus(currentUser.id)
             ? PresenceStore.getStatus(currentUser.id)
-            : "online";
+            : null;
 
         if (Dispatcher && Dispatcher.subscribe) {
             Dispatcher.subscribe("IDLE", this.handleDispatch);
@@ -886,6 +1086,7 @@ module.exports = class StatusThemeSwitcher {
         this.heartbeatInterval = setInterval(() => {
             try {
                 if (!this.statusGuardUnpatch) this.installStatusGuard();
+                if (!this.closeGuardUnpatch) this.installCloseGuard();
                 this.checkCustomInactivity();
                 this.checkCurrentStatus();
                 this.drainStatusRequest();
@@ -1223,6 +1424,51 @@ module.exports = class StatusThemeSwitcher {
                 && this.hasOwn(profile, "nameplateSku") && profile.nameplateSku !== undefined);
     }
 
+    saveLastAppliedAvatar(userId, avatarData, hash) {
+        this.lastAppliedAvatar = {
+            userId,
+            fingerprint: this.avatarFingerprint(avatarData),
+            hash
+        };
+        try {
+            BdApi.Data.save(this.pluginName, "lastAppliedAvatar", this.lastAppliedAvatar);
+        } catch {
+            // Failing to cache the avatar hash only causes a re-check after restart.
+        }
+    }
+
+    buildCustomStatusPayload(profile) {
+        const text = profile?.statusText?.trim();
+        return text
+            ? { text, emoji_name: null, emoji_id: null, expires_at: null }
+            : null;
+    }
+
+    buildAccountPatchBody(profile, user) {
+        const body = {};
+        if (!profile || !user) return body;
+        // An empty preset name means keep the current name.
+        const name = profile.displayName?.trim();
+        const currentName = user.global_name ?? user.globalName ?? null;
+        if (this.settings.syncDisplayName && name && name !== currentName) body.global_name = name;
+        if (this.settings.syncAvatar && this.needsAvatarUpdate(profile, user)) body.avatar = profile.avatar;
+
+        // Collectible presets use the same account request as the name and
+        // avatar. An absent preset leaves the current item alone; null
+        // explicitly clears it. Only changed values are sent.
+        const decorationPreset = this.settings.syncAvatarDecoration !== false
+            ? this.getProfileCollectiblePreset(profile, "avatarDecorationSku") : undefined;
+        if (decorationPreset !== undefined && decorationPreset !== this.getUserDecorationSku(user)) {
+            body.avatar_decoration_sku_id = decorationPreset;
+        }
+        const nameplatePreset = this.settings.syncNameplate !== false
+            ? this.getProfileCollectiblePreset(profile, "nameplateSku") : undefined;
+        if (nameplatePreset !== undefined && nameplatePreset !== this.getUserNameplateSku(user)) {
+            body.nameplate_sku_id = nameplatePreset;
+        }
+        return body;
+    }
+
     async executeFullSync(targetStatus, options = {}) {
         if (this.stopped) return false;
         if (options.request && this.pendingStatusRequest === options.request) {
@@ -1305,25 +1551,7 @@ module.exports = class StatusThemeSwitcher {
             if ((automatic && this.settings.manualSyncMode) || ((automatic || options.scheduled || options.userRequested) && this.desiredStatus !== targetStatus)) return false;
             stage = "profile";
 
-            const body = {};
-            // An empty preset name means keep the current name.
-            const name = profile.displayName?.trim();
-            if (this.settings.syncDisplayName && name && name !== account.global_name) body.global_name = name;
-            if (this.settings.syncAvatar && this.needsAvatarUpdate(profile, account)) body.avatar = profile.avatar;
-
-            // Collectible presets use the same account request as the name and
-            // avatar. An absent preset leaves the current item alone; null
-            // explicitly clears it. Only changed values are sent.
-            const decorationPreset = this.settings.syncAvatarDecoration !== false
-                ? this.getProfileCollectiblePreset(profile, "avatarDecorationSku") : undefined;
-            if (decorationPreset !== undefined && decorationPreset !== this.getUserDecorationSku(account)) {
-                body.avatar_decoration_sku_id = decorationPreset;
-            }
-            const nameplatePreset = this.settings.syncNameplate !== false
-                ? this.getProfileCollectiblePreset(profile, "nameplateSku") : undefined;
-            if (nameplatePreset !== undefined && nameplatePreset !== this.getUserNameplateSku(account)) {
-                body.nameplate_sku_id = nameplatePreset;
-            }
+            const body = this.buildAccountPatchBody(profile, account);
 
             if (Object.keys(body).length) {
                 // One account update avoids competing profile requests.
@@ -1368,12 +1596,7 @@ module.exports = class StatusThemeSwitcher {
                 this.lastHandledStatus = null;
                 if (body.avatar && user.avatar) {
                     this.recordAvatarChange();
-                    this.lastAppliedAvatar = {
-                        userId: user.id,
-                        fingerprint: this.avatarFingerprint(body.avatar),
-                        hash: user.avatar
-                    };
-                    BdApi.Data.save(this.pluginName, "lastAppliedAvatar", this.lastAppliedAvatar);
+                    this.saveLastAppliedAvatar(user.id, body.avatar, user.avatar);
                 }
                 if (!isCurrent()) return false;
                 stage = "profile refresh";
@@ -1413,9 +1636,7 @@ module.exports = class StatusThemeSwitcher {
             // still catching up after the profile write.
             if (changePresence || options.userRequested) settingsBody.status = targetStatus;
             if (this.settings.syncStatusMessage) {
-                settingsBody.custom_status = text
-                    ? { text, emoji_name: null, emoji_id: null, expires_at: null }
-                    : null;
+                settingsBody.custom_status = this.buildCustomStatusPayload(profile);
             }
             if (Object.keys(settingsBody).length) {
                 this.debugLog("Status request", {
@@ -1434,6 +1655,10 @@ module.exports = class StatusThemeSwitcher {
                 this.lastObservedStatus = targetStatus;
             }
             this.hudDismissedStatus = null;
+            if (!automatic && this.hudElement && this.hudTargetStatus === targetStatus) {
+                if (this.settings.showSyncHUD) this.flashHUDMessage("Profile synced");
+                else this.hideSyncHUD();
+            }
             this.debugLog("Sync completed", { sync, elapsedMs: Date.now() - startedAt });
             return true;
         } catch (error) {
@@ -1921,6 +2146,9 @@ module.exports = class StatusThemeSwitcher {
             reader.onload = (e) => {
                 callback(e.target.result);
             };
+            reader.onerror = () => {
+                this.toast("Could not read that GIF file.", { type: "error" });
+            };
             reader.readAsDataURL(file);
             return;
         }
@@ -1943,7 +2171,13 @@ module.exports = class StatusThemeSwitcher {
                 const dataUrl = canvas.toDataURL("image/png", 0.9);
                 callback(dataUrl);
             };
+            img.onerror = () => {
+                this.toast("Could not load that image. Choose a PNG, JPG, or GIF.", { type: "error" });
+            };
             img.src = e.target.result;
+        };
+        reader.onerror = () => {
+            this.toast("Could not read that image file.", { type: "error" });
         };
         reader.readAsDataURL(file);
     }
@@ -2149,13 +2383,10 @@ module.exports = class StatusThemeSwitcher {
     getSettingsPanel() {
         const panel = document.createElement("div");
         panel.className = "sts-panel";
-        panel.style.padding = "16px";
-        panel.style.color = "#dcddde";
-        panel.style.fontFamily = "Whitney, 'Helvetica Neue', Helvetica, Arial, sans-serif";
 
         panel.innerHTML = `
             <style>
-                .sts-panel { color: #dbdee1; font: 14px/1.45 var(--font-primary, "gg sans", "Helvetica Neue", sans-serif); }
+                .sts-panel { padding: 16px; color: #dbdee1; font: 14px/1.45 var(--font-primary, "gg sans", "Helvetica Neue", sans-serif); }
                 .sts-section { margin-bottom: 24px; padding-bottom: 18px; border-bottom: 1px solid #3f4147; }
                 .sts-title { font-size: 16px; font-weight: 700; margin-bottom: 12px; color: #f2f3f5; }
                 .sts-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 8px; background: #2b2d31; padding: 12px 14px; border-radius: 8px; }
@@ -2182,7 +2413,6 @@ module.exports = class StatusThemeSwitcher {
                 .sts-btn:disabled { opacity: .6; cursor: default; }
                 .sts-avatar-wrapper { position: relative; width: 56px; height: 56px; }
                 .sts-pfp-preview { width: 50px; height: 50px; border-radius: 50%; object-fit: cover; position: absolute; top: 3px; left: 3px; background: #202225; border: 2px solid #5865f2; }
-                .sts-dec-preview { width: 56px; height: 56px; position: absolute; top: 0; left: 0; pointer-events: none; }
                 .sts-pfp-row { display: flex; align-items: center; gap: 14px; margin-top: 8px; }
                 .sts-btn { background: #5865f2; color: #fff; border: none; border-radius: 4px; padding: 8px 12px; font-size: 12px; cursor: pointer; font-weight: 600; }
                 .sts-btn:hover { background: #4752c4; }
@@ -2217,6 +2447,14 @@ module.exports = class StatusThemeSwitcher {
                         <div class="sts-switch-desc">Used when automatic profiles is off.</div>
                     </div>
                     <input type="checkbox" id="sts-synchud" ${this.settings.showSyncHUD ? "checked" : ""}>
+                </div>
+
+                <div class="sts-switch-row">
+                    <div class="sts-switch-info">
+                        <label class="sts-switch-title" for="sts-invisible-close">Set Invisible on close</label>
+                        <div class="sts-switch-desc">Switch to Invisible and apply your Invisible profile when closing Discord.</div>
+                    </div>
+                    <input type="checkbox" id="sts-invisible-close" ${this.settings.invisibleOnClose !== false ? "checked" : ""}>
                 </div>
             </div>
 
@@ -2321,7 +2559,8 @@ module.exports = class StatusThemeSwitcher {
         });
 
         panel.querySelector("#sts-afkminutes").addEventListener("change", (e) => {
-            const val = Math.max(1, Math.min(60, parseInt(e.target.value) || 10));
+            const val = Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 10));
+            e.target.value = String(val);
             this.settings.customAfkMinutes = val;
             this.saveSettings();
         });
@@ -2330,6 +2569,11 @@ module.exports = class StatusThemeSwitcher {
             this.settings.showSyncHUD = e.target.checked;
             this.saveSettings();
             if (!e.target.checked) this.hideSyncHUD();
+        });
+
+        panel.querySelector("#sts-invisible-close").addEventListener("change", (e) => {
+            this.settings.invisibleOnClose = e.target.checked;
+            this.saveSettings();
         });
 
         const featureToggles = [
@@ -2473,6 +2717,7 @@ module.exports = class StatusThemeSwitcher {
 
             fileInput.addEventListener("change", (e) => {
                 const file = e.target.files[0];
+                fileInput.value = "";
                 if (!file) return;
 
                 this.processImageUpload(file, (dataUrl) => {
@@ -2484,6 +2729,7 @@ module.exports = class StatusThemeSwitcher {
             });
 
             removeBtn.addEventListener("click", () => {
+                fileInput.value = "";
                 this.settings.profiles[cfg.key].avatar = null;
                 pfpPreview.src = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 24 24'><rect fill='%23202225' width='24' height='24'/></svg>";
                 removeBtn.style.display = "none";

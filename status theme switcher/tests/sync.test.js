@@ -939,3 +939,240 @@ test("a stale echo after Change status now keeps the requested status", async ()
     assert.equal(f.plugin.pendingAutoSync?.status, "online");
     assert(f.logs.some(entry => entry.event === "Stale status echo ignored"));
 });
+
+test("closing the app sets status to invisible, applies the invisible profile, and then closes", async () => {
+    const f = fixture();
+    const events = [];
+    const origPatch = f.plugin.getModules().HTTP.patch;
+    const baseModules = f.plugin.getModules();
+    const wrappedHTTP = {
+        ...baseModules.HTTP,
+        async patch(req) {
+            events.push(`patch:${req.url}`);
+            return origPatch(req);
+        }
+    };
+    const settingsSection = { status: { value: "online" } };
+    const prevWebpack = BdApi.Webpack;
+    const prevPatcher = BdApi.Patcher;
+    const prevDiscordNative = global.DiscordNative;
+    BdApi.Webpack = {
+        getModule: () => ({
+            ProtoClass: { typeName: "discord.PreloadedUserSettings" },
+            getCurrentValue: () => ({ status: settingsSection }),
+            updateAsync: (_cat, fn) => {
+                events.push("settings:updateAsync");
+                fn(settingsSection);
+                return Promise.resolve();
+            }
+        })
+    };
+    BdApi.Patcher = {
+        instead(_id, target, key, wrapper) {
+            const orig = target[key];
+            target[key] = function (...args) {
+                return wrapper(this, args, orig);
+            };
+            return () => { target[key] = orig; };
+        }
+    };
+    global.DiscordNative = {
+        window: {
+            close(key) {
+                events.push(`close:${key}`);
+                return "closed";
+            }
+        }
+    };
+    try {
+        f.plugin.getModules = () => ({ ...baseModules, HTTP: wrappedHTTP });
+        f.plugin.installCloseGuard();
+        const result = await global.DiscordNative.window.close("main");
+        assert.equal(result, "closed");
+        assert.equal(settingsSection.status.value, "invisible");
+        const accountPatch = f.requests.find(r => r.method === "patch" && r.url === "/users/@me");
+        assert.equal(accountPatch.body.global_name, "invisible name");
+        assert.equal(accountPatch.body.avatar, "data:image/png;base64,invisible");
+        const settingsPatch = f.requests.find(r => r.method === "patch" && r.url === "/users/@me/settings");
+        assert.equal(settingsPatch.body.status, "invisible");
+        assert.equal(settingsPatch.body.custom_status.text, "invisible text");
+        assert.equal(events.at(-1), "close:main", "close must run only after invisible updates finish");
+        assert.equal(f.plugin.closingApp, false);
+    } finally {
+        f.plugin.uninstallCloseGuard();
+        BdApi.Webpack = prevWebpack;
+        BdApi.Patcher = prevPatcher;
+        global.DiscordNative = prevDiscordNative;
+    }
+});
+
+test("closing during a profile cooldown still sets invisible status without opening popups", async () => {
+    const f = fixture();
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    let popupOpened = false;
+    f.plugin.showStatusCooldown = () => { popupOpened = true; };
+    const closed = [];
+    const prevPatcher = BdApi.Patcher;
+    const prevDiscordNative = global.DiscordNative;
+    BdApi.Patcher = {
+        instead(_id, target, key, wrapper) {
+            const orig = target[key];
+            target[key] = function (...args) { return wrapper(this, args, orig); };
+            return () => { target[key] = orig; };
+        }
+    };
+    global.DiscordNative = {
+        window: { close(key) { closed.push(key); } }
+    };
+    try {
+        f.plugin.installCloseGuard();
+        await global.DiscordNative.window.close("main");
+        assert.equal(popupOpened, false);
+        assert.equal(f.requests.some(r => r.url === "/users/@me"), false, "profile write skipped during cooldown");
+        const settingsPatch = f.requests.find(r => r.url === "/users/@me/settings");
+        assert.equal(settingsPatch.body.status, "invisible");
+        assert.deepEqual(closed, ["main"]);
+    } finally {
+        f.plugin.uninstallCloseGuard();
+        BdApi.Patcher = prevPatcher;
+        global.DiscordNative = prevDiscordNative;
+    }
+});
+
+test("closing when already invisible and handled closes immediately without requests", () => {
+    const f = fixture();
+    f.setPresence("invisible");
+    f.plugin.lastHandledStatus = "invisible";
+    let closed = false;
+    const prevPatcher = BdApi.Patcher;
+    const prevDiscordNative = global.DiscordNative;
+    BdApi.Patcher = {
+        instead(_id, target, key, wrapper) {
+            const orig = target[key];
+            target[key] = function (...args) { return wrapper(this, args, orig); };
+            return () => { target[key] = orig; };
+        }
+    };
+    global.DiscordNative = {
+        window: { close() { closed = true; return "sync-close"; } }
+    };
+    try {
+        f.plugin.installCloseGuard();
+        const res = global.DiscordNative.window.close();
+        assert.equal(res, "sync-close");
+        assert.equal(closed, true);
+        assert.equal(f.requests.length, 0);
+    } finally {
+        f.plugin.uninstallCloseGuard();
+        BdApi.Patcher = prevPatcher;
+        global.DiscordNative = prevDiscordNative;
+    }
+});
+
+test("closing with invisibleOnClose disabled closes immediately without requests", () => {
+    const f = fixture();
+    f.plugin.settings.invisibleOnClose = false;
+    let closed = false;
+    const prevPatcher = BdApi.Patcher;
+    const prevDiscordNative = global.DiscordNative;
+    BdApi.Patcher = {
+        instead(_id, target, key, wrapper) {
+            const orig = target[key];
+            target[key] = function (...args) { return wrapper(this, args, orig); };
+            return () => { target[key] = orig; };
+        }
+    };
+    global.DiscordNative = {
+        window: { close() { closed = true; return "immediate"; } }
+    };
+    try {
+        f.plugin.installCloseGuard();
+        assert.equal(global.DiscordNative.window.close(), "immediate");
+        assert.equal(closed, true);
+        assert.equal(f.requests.length, 0);
+    } finally {
+        f.plugin.uninstallCloseGuard();
+        BdApi.Patcher = prevPatcher;
+        global.DiscordNative = prevDiscordNative;
+    }
+});
+
+test("closing still finishes on timeout even if Discord HTTP hangs", async () => {
+    const f = fixture({ patch: () => new Promise(() => {}) });
+    let closed = false;
+    const origApply = f.plugin.applyInvisibleOnClose.bind(f.plugin);
+    f.plugin.applyInvisibleOnClose = () => origApply({ timeoutMs: 30 });
+    const prevPatcher = BdApi.Patcher;
+    const prevDiscordNative = global.DiscordNative;
+    BdApi.Patcher = {
+        instead(_id, target, key, wrapper) {
+            const orig = target[key];
+            target[key] = function (...args) { return wrapper(this, args, orig); };
+            return () => { target[key] = orig; };
+        }
+    };
+    global.DiscordNative = {
+        window: { close() { closed = true; } }
+    };
+    try {
+        f.plugin.installCloseGuard();
+        await global.DiscordNative.window.close();
+        assert.equal(closed, true);
+    } finally {
+        f.plugin.uninstallCloseGuard();
+        BdApi.Patcher = prevPatcher;
+        global.DiscordNative = prevDiscordNative;
+    }
+});
+
+test("beforeunload ignores reload shortcuts and sets invisible on real window unload", async () => {
+    const f = fixture();
+    const listeners = {};
+    const prevWindow = global.window;
+    global.window = {
+        addEventListener(type, fn) { listeners[type] = fn; },
+        removeEventListener(type, fn) { if (listeners[type] === fn) delete listeners[type]; }
+    };
+    try {
+        f.plugin.installCloseGuard();
+        listeners.keydown({ metaKey: true, key: "r" });
+        listeners.beforeunload();
+        await settle();
+        assert.equal(f.requests.length, 0, "Cmd+R reload must not trigger invisible");
+
+        f.plugin.recentReloadTs = 0;
+        listeners.beforeunload();
+        await settle();
+        assert(f.requests.some(r => r.url === "/users/@me/settings" && r.body.status === "invisible"));
+    } finally {
+        f.plugin.uninstallCloseGuard();
+        global.window = prevWindow;
+    }
+});
+
+test("startup with no logged-in user does not emit a spurious error toast", () => {
+    const f = fixture();
+    const baseModules = f.plugin.getModules();
+    f.plugin.getModules = () => ({ ...baseModules, UserStore: { getCurrentUser: () => null }, Dispatcher: { subscribe() {}, unsubscribe() {}, dispatch() {} } });
+    f.plugin.loadSettings = () => {};
+    f.plugin.installStatusGuard = () => {};
+    f.plugin.installCloseGuard = () => {};
+    f.plugin.bindActivityListeners = () => {};
+    f.plugin.start();
+    clearInterval(f.plugin.heartbeatInterval);
+    f.plugin.heartbeatInterval = null;
+    assert.equal(f.plugin.lastObservedStatus, null);
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.toasts.length, 0);
+});
+
+test("manual Sync now flashes HUD confirmation on completion", async () => {
+    const f = fixture();
+    f.plugin.settings.manualSyncMode = true;
+    const flashed = [];
+    f.plugin.flashHUDMessage = message => flashed.push(message);
+    f.plugin.hudElement = { querySelectorAll: () => [], querySelector: () => null };
+    f.plugin.hudTargetStatus = "idle";
+    assert.equal(await f.plugin.handleSyncNowClick("idle"), true);
+    assert.deepEqual(flashed, ["Profile synced"]);
+});
