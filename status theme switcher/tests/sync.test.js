@@ -73,7 +73,7 @@ function statusAction(f, initialStatus = "online") {
     return { section, update, settings, original, get writes() { return writes; } };
 }
 
-test("a known cooldown applies the status now and opens the profile popup", async () => {
+test("strict mode holds the status and profile during a known cooldown", async () => {
     const f = fixture();
     const action = statusAction(f);
     f.plugin.serverCooldownUntil = Date.now() + 60_000;
@@ -81,19 +81,74 @@ test("a known cooldown applies the status now and opens the profile popup", asyn
     f.plugin.showStatusCooldown = target => { popup = target; };
     await action.update("idle");
     await settle();
-    assert.equal(action.writes, 0, "the native updater is still suppressed");
-    assert.equal(action.section.status.value, "online");
-    assert.equal(f.requests.length, 1);
-    assert.equal(f.requests[0].url, "/users/@me/settings");
-    assert.equal(f.requests[0].body.status, "idle");
-    assert.equal(f.requests[0].body.custom_status.text, "idle text");
+    assert.equal(action.writes, 0, "the native updater is suppressed until the profile can follow");
+    assert.equal(action.section.status.value, "online", "the last matched status is held");
+    assert.equal(f.requests.length, 0, "no blocked profile or status-only write is attempted");
     assert.equal(popup, "idle");
     assert.equal(f.plugin.scheduledStatus, null);
+    assert.equal(f.plugin.pendingAutoSync, null);
+    assert.equal(f.plugin.pendingStatusRequest?.status, "idle");
+    assert.equal(f.plugin.pendingStatusRequest?.strictHold, true);
     assert.equal(f.plugin.desiredStatus, "idle");
-    assert.equal(f.plugin.pendingAutoSync?.status, "idle");
-    f.plugin.closeCooldownDialog();
-    f.plugin.drainScheduledStatus();
+
+    f.plugin.serverCooldownUntil = 0;
+    f.plugin.pendingStatusRequest.nextAttemptAt = 0;
+    f.plugin.drainStatusRequest();
+    await settle();
+    assert.equal(action.writes, 1, "the held status applies once the profile write is allowed");
+    assert.equal(action.section.status.value, "idle");
+    assert.equal(f.plugin.pendingStatusRequest, null);
+    assert.equal(f.plugin.lastProfileStatus, "idle");
+    assert.equal(f.plugin.lastHandledStatus, "idle");
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch.body.global_name, "idle name");
+    assert.equal(f.requests.at(-1).body.status, "idle");
+});
+
+test("legacy cooldown mode still applies the status now when strict matching is off", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    f.plugin.settings.strictProfileMatching = false;
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    let popup;
+    f.plugin.showStatusCooldown = target => { popup = target; };
+    await action.update("idle");
+    await settle();
     assert.equal(action.writes, 0);
+    assert.equal(action.section.status.value, "online");
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].body.status, "idle");
+    assert.equal(popup, "idle");
+    assert.equal(f.plugin.pendingAutoSync?.status, "idle");
+});
+
+test("manual mode changes presence through Discord without applying any preset fields", async () => {
+    for (const cooldown of [0, 60_000]) {
+        const f = fixture();
+        f.plugin.settings.manualSyncMode = true;
+        f.plugin.serverCooldownUntil = Date.now() + cooldown;
+        const action = statusAction(f);
+        await action.update("idle");
+        f.plugin.checkCurrentStatus();
+        assert.equal(action.writes, 1);
+        assert.equal(action.section.status.value, "idle");
+        assert.equal(f.requests.length, 0);
+        assert.equal(f.prompts.at(-1)[0], "idle");
+    }
+});
+
+test("switching to manual mode releases a held presence choice without applying its preset", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.showStatusCooldown = () => {};
+    await action.update("idle");
+    f.plugin.changeSyncMode(false);
+    await settle();
+    assert.equal(f.plugin.pendingStatusRequest, null);
+    assert.equal(f.plugin.pendingAutoSync, null);
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.requests[0].body, { status: "idle" });
 });
 
 test("Invisible is always allowed; its profile waits for the cooldown", async () => {
@@ -131,16 +186,22 @@ test("an allowed setting change invokes the updater once and preserves other fie
     assert.equal(action.section.showCurrentGame, true);
 });
 
-test("unrelated status-section preferences remain editable during cooldown", async () => {
+test("editing an unrelated status preference keeps a held status choice", async () => {
     const f = fixture();
     const action = statusAction(f);
     f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.showStatusCooldown = () => {};
+    await action.update("dnd");
+    const held = f.plugin.pendingStatusRequest;
+    assert.equal(held?.status, "dnd");
     f.plugin.showStatusCooldown = () => assert.fail("Unrelated preferences must remain editable");
     await f.plugin.guardStatusUpdate(action.settings, null, ["status", draft => {
         draft.showCurrentGame = false;
     }], action.original);
     assert.equal(action.section.showCurrentGame, false);
     assert.equal(action.section.status.value, "online");
+    assert.equal(f.plugin.pendingStatusRequest, held);
+    assert.equal(f.plugin.desiredStatus, "dnd");
 });
 
 test("explicitly scheduled changes run after cooldown, including in manual mode", async () => {
@@ -156,6 +217,42 @@ test("explicitly scheduled changes run after cooldown, including in manual mode"
     await settle();
     assert.equal(f.requests.at(-1).body.status, "idle");
     assert.equal(f.plugin.lastHandledStatus, "idle");
+});
+
+test("an explicitly scheduled switch stops retrying after persistent network errors", async () => {
+    for (const manual of [true, false]) {
+        const f = fixture({ get: () => { throw { status: 503 }; } });
+        f.plugin.settings.manualSyncMode = manual;
+        f.plugin.scheduleStatusChange("idle");
+        await settle();
+        for (const attempt of [1, 2]) {
+            assert.equal(f.plugin.scheduledStatus.attempt, attempt);
+            f.plugin.scheduledStatus.dueAt = 0;
+            f.plugin.drainScheduledStatus();
+            await settle();
+        }
+        assert.equal(f.plugin.scheduledStatus, null);
+        assert.equal(f.requests.length, 3);
+        assert.equal(f.toasts.length, 1);
+    }
+});
+
+test("turning off the held preset's account fields releases its status during cooldown", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.showStatusCooldown = () => {};
+    await action.update("idle");
+    const pending = f.plugin.pendingStatusRequest;
+    assert(pending.nextAttemptAt > Date.now());
+    f.plugin.settings.profiles.idle.fields = {
+        displayName: false, avatar: false, avatarDecoration: false, nameplate: false
+    };
+    f.plugin.drainSyncQueues();
+    await settle();
+    assert.equal(action.section.status.value, "idle");
+    assert.equal(f.plugin.pendingStatusRequest, null);
+    assert(!f.requests.some(req => req.url === "/users/@me" && req.method === "patch"));
 });
 
 test("a new Invisible choice cancels an earlier scheduled status", async () => {
@@ -179,7 +276,7 @@ test("a presence change from another device cancels a scheduled status", () => {
     assert.equal(f.requests.length, 0);
 });
 
-test("try first: a server rate limit falls back to the status now and opens the popup", async () => {
+test("a server rate limit holds the status and only retries the newest explicit choice", async () => {
     const f = fixture({ patch: req => {
         if (req.url === "/users/@me") throw { status: 429, body: { retry_after: 90 } };
         return { status: 200, ok: true, body: { ...req.body } };
@@ -191,40 +288,39 @@ test("try first: a server rate limit falls back to the status now and opens the 
     f.plugin.avatarHistory = Array(10).fill(Date.now());
     await action.update("idle");
     await settle();
-    assert.equal(f.requests.length, 3, "account check, failed profile change, then status-only");
+    assert.equal(f.requests.length, 2, "account check, then the rate-limited profile change");
     assert.equal(action.writes, 0);
     assert.equal(action.section.status.value, "online");
-    assert.equal(f.requests.at(-1).url, "/users/@me/settings");
-    assert.equal(f.requests.at(-1).body.status, "idle");
-    assert.equal(f.requests.at(-1).body.custom_status.text, "idle text");
     assert.equal(popup, "idle");
-    assert.equal(f.plugin.scheduledStatus, null);
-    assert.equal(f.plugin.pendingAutoSync?.status, "idle");
+    assert.equal(f.plugin.pendingStatusRequest?.status, "idle");
+    assert.equal(f.plugin.pendingStatusRequest?.strictHold, true);
+    assert.equal(f.plugin.pendingAutoSync, null);
     assert(f.plugin.getSyncCooldownSeconds() >= 89);
     assert.equal(f.plugin.serverCooldownEstimated, false);
     await action.update("dnd");
     await settle();
-    assert.equal(f.requests.length, 4, "the known cooldown needs no profile attempt");
-    assert.equal(f.requests.at(-1).body.status, "dnd");
-    assert.equal(f.requests.at(-1).body.custom_status.text, "dnd text");
+    assert.equal(f.requests.length, 2, "the known cooldown needs no profile attempt");
     assert.equal(popup, "dnd");
+    assert.equal(f.plugin.pendingStatusRequest?.status, "dnd", "only the newest choice is queued");
+    assert.equal(f.plugin.desiredStatus, "dnd");
 });
 
-test("a profile validation error still applies the requested status", async () => {
+test("a profile validation error holds the last matched status instead of advancing it", async () => {
     const f = fixture({ patch: () => { throw { status: 400, body: { code: 50035,
         errors: { global_name: { _errors: [{ code: "BASE_TYPE_MAX_LENGTH", message: "Name too long" }] } } } }; } });
     const action = statusAction(f);
     f.plugin.showStatusCooldown = () => assert.fail("Not a rate limit");
     await action.update("idle");
     await settle();
-    assert.equal(action.writes, 1, "the status must not be lost");
-    assert.equal(action.section.status.value, "idle");
+    assert.equal(action.writes, 0, "the status must not move ahead of a failed profile");
+    assert.equal(action.section.status.value, "online");
     assert.equal(f.plugin.getSyncCooldownSeconds(), 0);
+    assert.equal(f.plugin.pendingStatusRequest, null);
     assert.equal(f.plugin.pendingAutoSync, null, "a validation error is not retried");
     assert(f.toasts.some(toast => toast.type === "error"));
 });
 
-test("a transient profile failure still applies a user-requested status", async () => {
+test("a transient profile failure holds the status and retries the explicit choice", async () => {
     let failCheck = true;
     const f = fixture({ get: () => {
         if (failCheck) {
@@ -236,19 +332,22 @@ test("a transient profile failure still applies a user-requested status", async 
     const action = statusAction(f);
     await action.update("dnd");
     await settle();
-    assert.equal(action.writes, 1, "the status must follow even when the profile check fails");
-    assert.equal(action.section.status.value, "dnd");
-    assert.equal(f.plugin.pendingAutoSync.status, "dnd", "the profile is queued for retry");
+    assert.equal(action.writes, 0, "the status is held while the profile is unavailable");
+    assert.equal(action.section.status.value, "online");
+    assert.equal(f.plugin.pendingStatusRequest?.status, "dnd");
+    assert(f.plugin.pendingStatusRequest.nextAttemptAt > Date.now(), "the profile retry is delayed");
 
-    f.plugin.pendingAutoSync.dueAt = 0;
-    f.plugin.drainAutoSync();
+    f.plugin.pendingStatusRequest.nextAttemptAt = 0;
+    f.plugin.drainStatusRequest();
     await settle();
+    assert.equal(action.writes, 1);
+    assert.equal(action.section.status.value, "dnd");
     assert.equal(f.plugin.lastHandledStatus, "dnd");
     const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
     assert.equal(accountPatch.body.global_name, "dnd name");
 });
 
-test("automatic syncs retry transient errors a bounded number of times", async () => {
+test("transient settings errors retry only the settings route a bounded number of times", async () => {
     let statusWrites = 0;
     const f = fixture({ patch: request => {
         if (request.url === "/users/@me/settings") {
@@ -261,20 +360,20 @@ test("automatic syncs retry transient errors a bounded number of times", async (
     f.plugin.onDetectedStatusEvent("idle", "test");
     await settle();
     assert.equal(statusWrites, 1);
-    assert.equal(f.plugin.pendingAutoSync.attempt, 1);
-    assert(f.plugin.pendingAutoSync.dueAt > Date.now(), "the retry is delayed");
+    assert.equal(f.plugin.pendingSettingsRetry.attempt, 1);
+    assert(f.plugin.pendingSettingsRetry.dueAt > Date.now(), "the retry is delayed");
 
-    f.plugin.pendingAutoSync.dueAt = 0;
-    f.plugin.drainAutoSync();
-    await settle();
+    f.plugin.pendingSettingsRetry.dueAt = 0;
+    await f.plugin.drainSettingsRetry();
     assert.equal(statusWrites, 2);
-    assert.equal(f.plugin.pendingAutoSync.attempt, 2);
+    assert.equal(f.plugin.pendingSettingsRetry.attempt, 2);
 
-    f.plugin.pendingAutoSync.dueAt = 0;
-    f.plugin.drainAutoSync();
-    await settle();
+    f.plugin.pendingSettingsRetry.dueAt = 0;
+    await f.plugin.drainSettingsRetry();
     assert.equal(statusWrites, 3);
-    assert.equal(f.plugin.pendingAutoSync, null, "retries stop after three attempts");
+    assert.equal(f.plugin.pendingSettingsRetry, null, "retries stop after three attempts");
+    assert.equal(f.requests.filter(request => request.url === "/users/@me").length, 2,
+        "the account is checked and updated only once");
     assert(f.toasts.some(toast => toast.type === "error"), "the final failure is reported once");
 });
 
@@ -300,6 +399,63 @@ test("estimated cooldown waits for the 10-minute avatar window to free up", () =
     assert(seconds <= 10 * 60);
     f.plugin.avatarHistory = [];
     assert.equal(f.plugin.estimateProfileCooldownMs(), 60_000);
+});
+
+test("an unexpired profile cooldown survives restart for the same Discord account", () => {
+    const originalData = BdApi.Data;
+    const values = new Map();
+    BdApi.Data = { save: (_plugin, key, value) => values.set(key, value), load: (_plugin, key) => values.get(key) };
+    try {
+        const f = fixture();
+        f.plugin.describeSyncError({ status: 429, headers: { "Retry-After": "60" } });
+        const next = fixture();
+        next.plugin.restoreProfileCooldown();
+        assert.equal(next.plugin.serverCooldownUntil, f.plugin.serverCooldownUntil);
+        assert.equal(next.plugin.serverCooldownEstimated, false);
+        next.account.id = "another-user";
+        next.plugin.restoreProfileCooldown();
+        assert.equal(next.plugin.serverCooldownUntil, 0);
+    } finally {
+        BdApi.Data = originalData;
+    }
+});
+
+test("a long server-directed profile cooldown is never shortened by an estimated or shorter response", () => {
+    const f = fixture();
+    f.plugin.describeSyncError({ response: {
+        status: 429, body: '{"retry_after":7200}', headers: { "Retry-After": "2" }
+    } });
+    const deadline = f.plugin.serverCooldownUntil;
+    assert(deadline >= Date.now() + 7_199_000);
+    f.plugin.describeSyncError({ status: 429 });
+    f.plugin.describeSyncError({ status: 429, body: { retry_after: 2 } });
+    assert.equal(f.plugin.serverCooldownUntil, deadline);
+    assert.equal(f.plugin.serverCooldownEstimated, false);
+});
+
+test("a global limit pauses even status-only writes and collectible reads", async () => {
+    const f = fixture({ patch: () => ({
+        status: 429, ok: false, headers: { "X-RateLimit-Scope": "global", "Retry-After": "90" }
+    }) });
+    await f.plugin.applyStatusOnly("online");
+    assert(f.plugin.globalCooldownUntil >= Date.now() + 89_000);
+    await f.plugin.applyStatusOnly("idle");
+    assert.equal(f.plugin.pendingSettingsRetry.status, "idle");
+    await assert.rejects(f.plugin.loadOwnedCollectibles(), error => error.blockedByGlobal === true);
+    assert.equal(f.requests.length, 1);
+});
+
+test("a nested status field limit retries only the settings write", async () => {
+    const f = fixture({ patch: request => request.url === "/users/@me/settings"
+        ? { ok: false, status: 400, body: JSON.stringify({ errors: {
+            custom_status: { text: { _errors: [{ code: "CUSTOM_STATUS_RATE_LIMIT" }] } }
+        } }) }
+        : { status: 200, body: { ...f.account } } });
+    f.plugin.onDetectedStatusEvent("dnd", "test");
+    await settle();
+    assert.equal(f.plugin.pendingSettingsRetry?.status, "dnd");
+    assert(f.plugin.settingsCooldownUntil > Date.now());
+    assert.equal(f.plugin.serverCooldownUntil, 0);
 });
 
 test("Change status only now applies the status and syncs the profile after the cooldown", async () => {
@@ -358,7 +514,7 @@ test("a failed status write still applies the status so the profile stays in syn
     assert.equal(action.section.status.value, "dnd");
     assert.equal(f.plugin.lastHandledStatus, null, "the text is still pending");
     assert.equal(f.plugin.desiredStatus, "dnd");
-    assert.equal(f.plugin.pendingAutoSync.status, "dnd");
+    assert.equal(f.plugin.pendingSettingsRetry.status, "dnd");
     assert.equal(f.toasts.length, 0, "no bottom-right notification for a pending text retry");
 });
 
@@ -524,9 +680,9 @@ test("collectible pickers represent unset, clear, saved, and current states", ()
 
     f.plugin.renderCollectibleSelect(select, "decoration", "online");
     assert.equal(select.value, "__unset__");
-    assert.match(select.innerHTML, /Leave unchanged/);
+    assert.match(select.innerHTML, /leave unchanged/);
     assert.match(select.innerHTML, /Star/);
-    assert.match(select.innerHTML, /Current \(333\)/);
+    assert.match(select.innerHTML, /current \(333\)/);
 
     f.plugin.settings.profiles.online.avatarDecorationSku = undefined;
     f.plugin.renderCollectibleSelect(select, "decoration", "online");
@@ -539,17 +695,17 @@ test("collectible pickers represent unset, clear, saved, and current states", ()
     f.plugin.settings.profiles.online.avatarDecorationSku = "222";
     f.plugin.renderCollectibleSelect(select, "decoration", "online");
     assert.equal(select.value, "222");
-    assert.match(select.innerHTML, /Saved \(222\)/);
+    assert.match(select.innerHTML, /saved \(222\)/);
 
     f.plugin.settings.profiles.online.avatarDecorationSku = "111";
     f.plugin.renderCollectibleSelect(select, "decoration", "online");
     assert.equal(select.value, "111");
-    assert.doesNotMatch(select.innerHTML, /Saved \(111\)/);
+    assert.doesNotMatch(select.innerHTML, /saved \(111\)/);
 
     const nameplateSelect = { innerHTML: "", value: "" };
     f.plugin.renderCollectibleSelect(nameplateSelect, "nameplate", "online");
     assert.equal(nameplateSelect.value, "__unset__");
-    assert.match(nameplateSelect.innerHTML, /Current \(444\)/);
+    assert.match(nameplateSelect.innerHTML, /current \(444\)/);
 });
 
 test("Invisible interrupts a pending normal status change", async () => {
@@ -656,9 +812,15 @@ test("a newer status during the account check replaces the pending sync", async 
     f.plugin.onDetectedStatusEvent("dnd", "test");
     release({ status: 200, body: { ...f.account } });
     await settle();
-    assert.equal(f.requests.length, 1);
-    assert.equal(f.plugin.pendingAutoSync.status, "dnd");
+    assert.equal(f.requests.length, 2, "the superseded sync starts only the newest target");
+    assert.equal(f.requests[1].method, "get");
+    assert.equal(f.plugin.activeSyncStatus, "dnd");
+    assert.equal(f.plugin.pendingAutoSync, null);
     assert.equal(f.plugin.lastHandledStatus, null);
+    release({ status: 200, body: { ...f.account } });
+    await settle();
+    assert.equal(f.plugin.lastHandledStatus, "dnd");
+    assert.equal(f.plugin.lastProfileStatus, "dnd");
 });
 
 test("a newer status during an upload skips the stale presence/status write", async () => {
@@ -671,9 +833,47 @@ test("a newer status during an upload skips the stale presence/status write", as
     f.plugin.onDetectedStatusEvent("invisible", "test");
     release();
     await settle();
-    assert.equal(f.requests.length, 2);
-    assert.equal(f.plugin.pendingAutoSync.status, "invisible");
+    assert.equal(f.requests.length, 4, "the newest target starts immediately after the stale upload");
+    assert.equal(f.requests[2].method, "get", "the superseded status write is never sent");
+    assert.equal(f.plugin.activeSyncStatus, "invisible");
+    assert.equal(f.plugin.lastProfileStatus, "idle", "the stale profile is remembered as applied");
     assert(f.logs.some(log => log.event === "Sync superseded"));
+    release();
+    await settle();
+    release();
+    await settle();
+    assert.equal(f.plugin.lastHandledStatus, "invisible");
+    assert.equal(f.plugin.lastProfileStatus, "invisible");
+});
+
+test("choosing the visible status during an avatar upload restores its match", async () => {
+    let finishUpload;
+    const f = fixture({ patch: req => {
+        const apply = () => {
+            if (req.url === "/users/@me") {
+                f.account.global_name = req.body.global_name;
+                f.account.avatar = req.body.avatar;
+            }
+            return { status: 200, ok: true, body: { ...f.account } };
+        };
+        if (req.body.global_name === "dnd name") {
+            return new Promise(resolve => { finishUpload = () => resolve(apply()); });
+        }
+        return apply();
+    } });
+    const action = statusAction(f);
+    f.plugin.lastProfileStatus = "online";
+    f.plugin.lastHandledStatus = "online";
+    await action.update("dnd");
+    await settle();
+    assert.equal(typeof finishUpload, "function");
+    await action.update("online");
+    finishUpload();
+    await settle();
+    assert.equal(action.writes, 0);
+    assert.equal(f.account.global_name, "online name");
+    assert.deepEqual(f.requests.filter(request => request.url === "/users/@me/settings").map(req => req.body.status), ["online"]);
+    assert.equal(f.plugin.lastHandledStatus, "online");
 });
 
 test("manual sync still works; duplicate clicks cannot send competing requests", async () => {
@@ -755,12 +955,67 @@ test("automatic default migrates once and preserves subsequent manual choices", 
     const first = new Plugin();
     first.loadSettings();
     assert.equal(first.settings.manualSyncMode, false);
+    assert.equal(first.settings.strictProfileMatching, true, "strict matching defaults on");
     assert.equal(first.settings.profiles.online.displayName, "Keep me");
     saved.automaticSyncMigration = 1;
     const next = new Plugin();
     next.loadSettings();
     assert.equal(next.settings.manualSyncMode, true);
+    assert.equal(next.settings.strictProfileMatching, true);
     BdApi.Data.load = () => undefined;
+});
+
+test("per-status field flags default on and honor explicit offs", () => {
+    const f = fixture();
+    assert.deepEqual(f.plugin.getStatusFields("online"), {
+        displayName: true,
+        avatar: true,
+        avatarDecoration: true,
+        nameplate: true,
+        statusText: true
+    });
+    f.plugin.settings.profiles.online.fields = { avatar: false, statusText: false };
+    const fields = f.plugin.getStatusFields("online");
+    assert.equal(fields.avatar, false);
+    assert.equal(fields.statusText, false);
+    assert.equal(fields.nameplate, true);
+});
+
+test("per-status field choices persist through settings load", () => {
+    const saved = {
+        profiles: {
+            online: {
+                displayName: "Keep me",
+                fields: { displayName: false, avatar: false }
+            }
+        }
+    };
+    BdApi.Data.load = (_, key) => key === "settings" ? saved : undefined;
+    const plugin = new Plugin();
+    plugin.loadSettings();
+    assert.equal(plugin.statusFieldEnabled("online", "displayName"), false);
+    assert.equal(plugin.statusFieldEnabled("online", "avatar"), false);
+    assert.equal(plugin.statusFieldEnabled("online", "statusText"), true, "missing fields stay enabled");
+    assert.equal(plugin.settings.profiles.online.displayName, "Keep me");
+    BdApi.Data.load = () => undefined;
+});
+
+test("loading a saved preset preserves a custom message that matches an earlier default", () => {
+    const originalData = BdApi.Data;
+    BdApi.Data = {
+        load: (_plugin, key) => key === "settings"
+            ? { automaticSyncMigration: 1, profiles: { dnd: { statusText: "Do Not Disturb" } } }
+            : undefined,
+        save() {}
+    };
+    try {
+        const f = fixture();
+        f.plugin.loadSettings();
+        assert.equal(f.plugin.settings.profiles.dnd.statusText, "Do Not Disturb");
+        assert.equal(f.plugin.settings.profiles.idle.statusText, "Away");
+    } finally {
+        BdApi.Data = originalData;
+    }
 });
 
 test("clicking an already scheduled status keeps the existing schedule", async () => {
@@ -857,7 +1112,7 @@ test("a newer status-only choice wins over an older in-flight write", async () =
     await settle();
     assert.equal(typeof releaseFirst, "function");
     f.plugin.applyStatusOnly("online");
-    assert.equal(f.plugin.pendingStatusOnly, "online");
+    assert.equal(f.plugin.pendingStatusOnly?.status, "online");
     releaseFirst();
     await settle();
     await settle();
@@ -912,7 +1167,8 @@ test("a stale presence echo after a manual sync does not revert the status", asy
     assert.equal(action.writes, 1);
     assert(f.logs.some(entry => entry.event === "Stale status echo ignored"));
     f.plugin.onDetectedStatusEvent("online", "confirmed");
-    assert.equal(f.plugin.statusEchoGuard, null);
+    f.plugin.onDetectedStatusEvent("dnd", "delayed echo after confirmation");
+    assert.equal(f.plugin.desiredStatus, "online");
 });
 
 test("a manual status sync writes the presence to the server explicitly", async () => {
@@ -989,7 +1245,8 @@ test("closing the app sets status to invisible, applies the invisible profile, a
         f.plugin.installCloseGuard();
         const result = await global.DiscordNative.window.close("main");
         assert.equal(result, "closed");
-        assert.equal(settingsSection.status.value, "invisible");
+        assert.equal(settingsSection.status.value, "online", "a successful API write skips the native fallback");
+        assert.equal(events.filter(event => event === "patch:/users/@me/settings").length, 1);
         const accountPatch = f.requests.find(r => r.method === "patch" && r.url === "/users/@me");
         assert.equal(accountPatch.body.global_name, "invisible name");
         assert.equal(accountPatch.body.avatar, "data:image/png;base64,invisible");
@@ -1004,6 +1261,24 @@ test("closing the app sets status to invisible, applies the invisible profile, a
         BdApi.Patcher = prevPatcher;
         global.DiscordNative = prevDiscordNative;
     }
+});
+
+test("closing falls back to Discord's native status action after the settings API fails", async () => {
+    const f = fixture({ patch: req => {
+        if (req.url === "/users/@me/settings") return { status: 503, ok: false, body: {} };
+        return { status: 200, ok: true, body: { ...f.account } };
+    } });
+    const section = { status: { value: "online" } };
+    let nativeWrites = 0;
+    f.plugin.getUserSettingsModule = () => ({
+        updateAsync(_category, updater) {
+            nativeWrites++;
+            updater(section);
+        }
+    });
+    await f.plugin.applyInvisibleOnClose();
+    assert.equal(nativeWrites, 1);
+    assert.equal(section.status.value, "invisible");
 });
 
 test("closing during a profile cooldown still sets invisible status without opening popups", async () => {
@@ -1129,12 +1404,19 @@ test("beforeunload ignores reload shortcuts and sets invisible on real window un
     const f = fixture();
     const listeners = {};
     const prevWindow = global.window;
+    const prevPatcher = BdApi.Patcher;
+    const prevDiscordNative = global.DiscordNative;
+    BdApi.Patcher = {
+        instead() { assert.fail("The close guard must skip a read-only native bridge"); }
+    };
+    global.DiscordNative = { window: Object.freeze({ close() {} }) };
     global.window = {
         addEventListener(type, fn) { listeners[type] = fn; },
         removeEventListener(type, fn) { if (listeners[type] === fn) delete listeners[type]; }
     };
     try {
         f.plugin.installCloseGuard();
+        assert(f.logs.some(entry => entry.reason === "native close is read-only"));
         listeners.keydown({ metaKey: true, key: "r" });
         listeners.beforeunload();
         await settle();
@@ -1146,7 +1428,34 @@ test("beforeunload ignores reload shortcuts and sets invisible on real window un
         assert(f.requests.some(r => r.url === "/users/@me/settings" && r.body.status === "invisible"));
     } finally {
         f.plugin.uninstallCloseGuard();
+        assert.deepEqual(listeners, {});
         global.window = prevWindow;
+        BdApi.Patcher = prevPatcher;
+        global.DiscordNative = prevDiscordNative;
+    }
+});
+
+test("the heartbeat does not retry a failed native close patch", t => {
+    const f = fixture();
+    const prevPatcher = BdApi.Patcher;
+    const prevDiscordNative = global.DiscordNative;
+    let attempts = 0;
+    BdApi.Patcher = { instead() { attempts++; throw new TypeError("close hook unavailable"); } };
+    global.DiscordNative = { window: { close() {} } };
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    f.plugin.installStatusGuard = () => {};
+    f.plugin.checkCurrentStatus = () => {};
+    f.plugin.bindEvents();
+    try {
+        f.plugin.installCloseGuard();
+        t.mock.timers.tick(6000);
+        assert.equal(attempts, 1);
+        assert.equal(f.logs.filter(entry => entry.event === "Close guard using beforeunload").length, 1);
+    } finally {
+        clearInterval(f.plugin.heartbeatInterval);
+        f.plugin.uninstallCloseGuard();
+        BdApi.Patcher = prevPatcher;
+        global.DiscordNative = prevDiscordNative;
     }
 });
 
@@ -1175,4 +1484,460 @@ test("manual Sync now flashes HUD confirmation on completion", async () => {
     f.plugin.hudTargetStatus = "idle";
     assert.equal(await f.plugin.handleSyncNowClick("idle"), true);
     assert.deepEqual(flashed, ["Profile synced"]);
+});
+
+test("rapid churn during a cooldown applies only the newest target once", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.showStatusCooldown = () => {};
+    await action.update("dnd");
+    await action.update("online");
+    await action.update("idle");
+    await settle();
+    assert.equal(action.writes, 0);
+    assert.equal(action.section.status.value, "online", "the last matched green status is held");
+    assert.equal(f.requests.length, 0, "no intermediate profile or status writes");
+    assert.equal(f.plugin.pendingStatusRequest?.status, "idle");
+    assert.equal(f.plugin.desiredStatus, "idle");
+
+    f.plugin.serverCooldownUntil = 0;
+    f.plugin.pendingStatusRequest.nextAttemptAt = 0;
+    f.plugin.drainStatusRequest();
+    await settle();
+    assert.equal(action.writes, 1);
+    assert.equal(action.section.status.value, "idle");
+    assert.equal(f.plugin.lastProfileStatus, "idle");
+    assert.equal(f.plugin.lastHandledStatus, "idle");
+    assert.equal(f.requests.filter(request => request.method === "patch" && request.url === "/users/@me").length, 1);
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch.body.global_name, "idle name");
+    assert(!f.requests.some(request => request.body?.global_name === "dnd name"));
+    assert(!f.requests.some(request => request.body?.global_name === "online name"));
+});
+
+test("returning to an earlier status reapplies its profile after a partial sync", async () => {
+    const f = fixture();
+    f.setPresence("dnd");
+    f.plugin.lastObservedStatus = "dnd";
+    f.plugin.lastHandledStatus = "online";
+    f.plugin.lastProfileStatus = "dnd";
+    f.setPresence("online");
+    f.plugin.checkCurrentStatus();
+    await settle();
+    assert.equal(f.plugin.desiredStatus, "online");
+    assert.equal(f.plugin.lastProfileStatus, "online");
+    assert.equal(f.plugin.lastHandledStatus, "online");
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch?.body.global_name, "online name");
+});
+
+test("all distinguishable bucket transitions apply their matching profile", async () => {
+    const transitions = [
+        ["online", "idle"], ["online", "dnd"], ["online", "invisible"], ["online", "offline"],
+        ["idle", "online"], ["idle", "dnd"], ["idle", "invisible"], ["idle", "offline"],
+        ["dnd", "online"], ["dnd", "idle"], ["dnd", "invisible"], ["dnd", "offline"],
+        ["invisible", "online"], ["invisible", "idle"], ["invisible", "dnd"],
+        ["offline", "online"], ["offline", "idle"], ["offline", "dnd"]
+    ];
+    for (const [from, to] of transitions) {
+        const f = fixture();
+        const fromKey = f.plugin.normalizeStatus(from);
+        const toKey = f.plugin.normalizeStatus(to);
+        f.setPresence(fromKey);
+        f.plugin.lastObservedStatus = fromKey;
+        f.plugin.lastHandledStatus = fromKey;
+        f.plugin.lastProfileStatus = fromKey;
+        f.plugin.onDetectedStatusEvent(to, `${from}->${to}`);
+        await settle();
+        assert.equal(f.plugin.lastHandledStatus, toKey, `${from} -> ${to}`);
+        assert.equal(f.plugin.lastProfileStatus, toKey, `${from} -> ${to} profile`);
+        const accountPatch = f.requests.find(request => request.method === "patch"
+            && request.url === "/users/@me" && request.body.global_name === `${toKey} name`);
+        assert(accountPatch, `${from} -> ${to} sent the target display name`);
+    }
+});
+
+test("Discord's status picker covers every pair in automatic and manual mode, with and without a cooldown", async () => {
+    const statuses = ["online", "idle", "dnd", "invisible"];
+    for (const manual of [false, true]) {
+        for (const limited of [false, true]) {
+            for (const from of statuses) {
+                for (const to of statuses.filter(key => key !== from)) {
+                    const f = fixture();
+                    f.plugin.settings.manualSyncMode = manual;
+                    f.plugin.serverCooldownUntil = limited ? Date.now() + 60_000 : 0;
+                    f.plugin.showStatusCooldown = () => {};
+                    f.setPresence(from);
+                    f.plugin.lastObservedStatus = from;
+                    const action = statusAction(f, from);
+                    const held = !manual && limited && to !== "invisible";
+                    const label = `${from} → ${to}, manual=${manual}, cooldown=${limited}`;
+                    await action.update(to);
+                    await settle();
+                    assert.equal(action.section.status.value, held ? from : to, label);
+                    if (manual) assert.equal(f.requests.length, 0, label);
+                    else if (limited) assert.equal(f.requests.length, 0, label);
+                    else if (to !== "invisible") assert.equal(f.plugin.lastProfileStatus, to, label);
+                    if (held) {
+                        assert.equal(f.plugin.pendingStatusRequest.status, to, label);
+                        f.plugin.serverCooldownUntil = 0;
+                        f.plugin.drainStatusRequest();
+                        await settle();
+                        assert.equal(action.section.status.value, to, label);
+                        assert.equal(f.plugin.lastProfileStatus, to, label);
+                    }
+                    if (!manual && to === "invisible") {
+                        f.plugin.checkCurrentStatus();
+                        f.plugin.serverCooldownUntil = 0;
+                        f.plugin.drainAutoSync();
+                        await settle();
+                        assert.equal(f.plugin.lastProfileStatus, to, label);
+                    }
+                }
+            }
+        }
+    }
+});
+
+test("Invisible to Offline and Offline to Invisible are ignored as the same grey bucket", async () => {
+    for (const [from, to] of [["invisible", "offline"], ["offline", "invisible"]]) {
+        const f = fixture();
+        const fromKey = f.plugin.normalizeStatus(from);
+        f.setPresence(fromKey);
+        f.plugin.lastObservedStatus = fromKey;
+        f.plugin.lastHandledStatus = fromKey;
+        f.plugin.lastProfileStatus = fromKey;
+        f.plugin.onDetectedStatusEvent(to, `${from}->${to}`);
+        await settle();
+        assert.equal(f.requests.length, 0, `${from} -> ${to} must not cause a profile write`);
+        assert.equal(f.plugin.pendingAutoSync, null);
+    }
+});
+
+test("a manual Idle choice cancels the automatic AFK return", async () => {
+    const f = fixture();
+    const action = statusAction(f, "idle");
+    f.setPresence("idle");
+    f.plugin.isAfkTriggered = true;
+    f.plugin.desiredStatus = "idle";
+    await action.update("idle");
+    assert.equal(f.plugin.isAfkTriggered, false);
+    assert(f.logs.some(entry => entry.event === "Manual status selected; AFK auto-return cancelled" && entry.status === "idle"));
+});
+
+test("automatic inactivity still switches presence in manual mode and leaves the profile alone", async () => {
+    const f = fixture();
+    f.plugin.settings.manualSyncMode = true;
+    f.plugin.lastActivityTs = 0;
+    f.plugin.checkCustomInactivity();
+    await settle();
+    assert.deepEqual(f.requests.map(req => req.body), [{ status: "idle" }]);
+    assert.equal(f.plugin.isAfkTriggered, true);
+    f.plugin.onDetectedStatusEvent("online", "Activity returned", { changePresence: true });
+    await settle();
+    assert.deepEqual(f.requests.map(req => req.body), [{ status: "idle" }, { status: "online" }]);
+});
+
+test("automatic AFK applies the yellow profile and holds green under a cooldown", async () => {
+    const f = fixture();
+    f.plugin.lastActivityTs = 0;
+    f.plugin.checkCustomInactivity();
+    await settle();
+    assert.equal(f.plugin.isAfkTriggered, true);
+    assert.equal(f.plugin.lastHandledStatus, "idle");
+    assert.equal(f.plugin.lastProfileStatus, "idle");
+    const settingsPatch = f.requests.find(request => request.url === "/users/@me/settings");
+    assert.equal(settingsPatch.body.status, "idle");
+
+    const held = fixture();
+    held.plugin.lastActivityTs = 0;
+    held.plugin.serverCooldownUntil = Date.now() + 60_000;
+    held.plugin.checkCustomInactivity();
+    await settle();
+    assert.equal(held.requests.length, 0, "green stays applied until the profile can follow");
+    assert.equal(held.plugin.pendingAutoSync?.status, "idle");
+    assert.equal(held.plugin.lastHandledStatus, null);
+
+    // Activity returns before the cooldown expires. The newest intent is
+    // green again, so the queued yellow transition is discarded.
+    held.plugin.onDetectedStatusEvent("online", "Activity Detected (Returned)", { changePresence: true });
+    await settle();
+    assert.equal(held.plugin.pendingAutoSync?.status, "online");
+    assert.equal(held.plugin.desiredStatus, "online");
+    held.plugin.serverCooldownUntil = 0;
+    held.plugin.pendingAutoSync.dueAt = 0;
+    held.plugin.drainAutoSync();
+    await settle();
+    assert.equal(held.plugin.lastHandledStatus, "online");
+    assert.equal(held.plugin.lastProfileStatus, "online");
+    assert(!held.requests.some(request => request.body?.global_name === "idle name"));
+});
+
+test("returning from AFK ignores delayed Idle after Discord has already shown Online", async () => {
+    const f = fixture();
+    const before = global.window;
+    const listeners = new Map();
+    global.window = {
+        addEventListener: (name, handler) => listeners.set(name, handler),
+        removeEventListener: name => listeners.delete(name)
+    };
+    const nativeStatus = { status: { value: "online" } };
+    const nativeWrites = [];
+    const native = {
+        getCurrentValue: () => ({ status: nativeStatus }),
+        updateAsync(category, updater) {
+            return f.plugin.guardStatusUpdate(native, native, [category, updater], (_category, update) => {
+                update(nativeStatus);
+                nativeWrites.push(nativeStatus.status.value);
+                f.setPresence(nativeStatus.status.value);
+                f.plugin.checkCurrentStatus();
+                return Promise.resolve();
+            });
+        }
+    };
+    f.plugin.getUserSettingsModule = () => native;
+    try {
+        f.plugin.bindActivityListeners();
+        f.plugin.lastActivityTs = 0;
+        f.plugin.checkCustomInactivity();
+        await settle();
+        assert.equal(f.plugin.isAfkTriggered, true);
+        assert.equal(f.plugin.lastHandledStatus, "idle");
+        f.setPresence("idle");
+        listeners.get("keydown")();
+        await settle();
+        assert.equal(f.plugin.isAfkTriggered, false);
+        assert.equal(f.plugin.lastHandledStatus, "online");
+        f.setPresence("online");
+        f.plugin.checkCurrentStatus();
+
+        const oldRequestCount = f.requests.length;
+        f.setPresence("idle");
+        f.plugin.checkCurrentStatus();
+        await settle();
+        assert.equal(f.plugin.desiredStatus, "online");
+        assert.equal(f.plugin.lastObservedStatus, "online", "an ignored observation is not accepted as current");
+        assert.equal(f.requests.length, oldRequestCount, "the late echo doesn't upload the Idle profile");
+        assert.deepEqual(nativeWrites, ["idle", "online"], "Discord's own status settings follow both AFK transitions");
+
+        await native.updateAsync("status", draft => { draft.status.value = "idle"; });
+        await settle();
+        assert.equal(f.plugin.lastHandledStatus, "idle", "choosing Idle explicitly still works immediately");
+    } finally {
+        f.plugin.unbindActivityListeners();
+        global.window = before;
+    }
+});
+
+test("a native return to Online during recent activity also ignores a delayed Idle echo", async () => {
+    const f = fixture();
+    f.plugin.lastObservedStatus = "idle";
+    f.plugin.desiredStatus = "idle";
+    f.setPresence("online");
+    f.plugin.checkCurrentStatus();
+    await settle();
+    f.setPresence("idle");
+    f.plugin.checkCurrentStatus();
+    await settle();
+    assert.equal(f.plugin.lastHandledStatus, "online");
+    assert(!f.requests.some(request => request.body?.global_name === "idle name"));
+
+    f.plugin.statusEchoGuard.until = Date.now() - 1;
+    f.plugin.checkCurrentStatus();
+    await settle();
+    assert.equal(f.plugin.lastHandledStatus, "idle", "a persistent change is accepted when the echo window ends");
+});
+
+test("an Online observation preserves the queued AFK return during a profile cooldown", async () => {
+    const f = fixture();
+    f.setPresence("idle");
+    f.plugin.lastObservedStatus = "idle";
+    f.plugin.desiredStatus = "idle";
+    f.plugin.lastHandledStatus = "idle";
+    f.plugin.lastProfileStatus = "idle";
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.onDetectedStatusEvent("online", "Activity resumed", { changePresence: true, fromStatus: "idle" });
+    const queued = f.plugin.pendingAutoSync;
+    assert.equal(queued.status, "online");
+    assert.equal(queued.changePresence, true);
+    f.setPresence("online");
+    f.plugin.checkCurrentStatus();
+    f.setPresence("idle");
+    f.plugin.checkCurrentStatus();
+    assert.equal(f.plugin.pendingAutoSync, queued, "neither store update rewrites the queued return");
+    assert.equal(f.requests.length, 0, "the profile cooldown is still respected");
+
+    f.setPresence("dnd");
+    f.plugin.checkCurrentStatus();
+    await settle();
+    assert.equal(f.plugin.desiredStatus, "dnd", "another status supersedes the queued return");
+    assert.equal(f.plugin.pendingAutoSync?.status, "dnd");
+});
+
+test("an external status change supersedes a strictly held choice", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    f.plugin.showStatusCooldown = () => {};
+    await action.update("dnd");
+    assert.equal(f.plugin.pendingStatusRequest?.status, "dnd");
+    f.setPresence("idle");
+    f.plugin.onDetectedStatusEvent("idle", "Other device");
+    await settle();
+    assert.equal(f.plugin.pendingStatusRequest, null, "the held dnd choice is discarded");
+    assert.equal(f.plugin.desiredStatus, "idle");
+    assert.equal(f.plugin.pendingAutoSync?.status, "idle");
+    assert.equal(action.writes, 0);
+
+    f.plugin.serverCooldownUntil = 0;
+    f.plugin.pendingAutoSync.dueAt = 0;
+    f.plugin.drainAutoSync();
+    await settle();
+    assert.equal(f.plugin.lastHandledStatus, "idle");
+    assert.equal(f.plugin.lastProfileStatus, "idle");
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert.equal(accountPatch.body.global_name, "idle name");
+    assert(!f.requests.some(request => request.body?.global_name === "dnd name"));
+});
+
+test("a profile-route 429 is not confused with a status-text 429", async () => {
+    let limited = true;
+    const f = fixture({ patch: req => {
+        if (req.url === "/users/@me/settings" && limited) throw { status: 429, body: { retry_after: 30 } };
+        if (req.body.global_name) f.account.global_name = req.body.global_name;
+        if (req.body.avatar) f.account.avatar = `hash-${req.body.avatar}`;
+        return { status: 200, ok: true, body: { ...f.account } };
+    } });
+    const action = statusAction(f);
+    await action.update("dnd");
+    await settle();
+    assert.equal(action.writes, 1, "the profile and presence applied before the text failure");
+    assert.equal(f.plugin.getSyncCooldownSeconds(), 0, "a settings 429 must not start a profile cooldown");
+    assert.equal(Number(f.plugin.serverCooldownUntil) || 0, 0);
+    assert.equal(f.plugin.pendingStatusRequest, null);
+    assert.equal(f.plugin.pendingSettingsRetry?.status, "dnd", "only the newest text catch-up remains");
+    assert(f.plugin.pendingSettingsRetry.dueAt >= Date.now() + 29_000);
+    await f.plugin.drainSettingsRetry();
+    assert.equal(f.requests.filter(req => req.url === "/users/@me/settings").length, 1);
+    f.plugin.settings.profiles.dnd.statusText = "Edited during cooldown";
+    limited = false;
+    f.plugin.settingsCooldownUntil = 0;
+    f.plugin.pendingSettingsRetry.dueAt = 0;
+    await f.plugin.drainSettingsRetry();
+    assert.equal(f.requests.at(-1).body.custom_status.text, "Edited during cooldown");
+    assert.equal(f.requests.filter(req => req.url === "/users/@me").length, 2);
+    assert.equal(f.plugin.lastHandledStatus, "dnd");
+    assert(f.logs.some(entry => entry.event === "Status route rate limited"));
+});
+
+test("display names can reset to the account username for any bucket", async () => {
+    const f = fixture();
+    f.plugin.settings.profiles.idle = {
+        displayName: "", resetDisplayName: true, avatar: null, statusText: "idle text"
+    };
+    assert.equal(f.plugin.profileHasWrites("idle"), true);
+    assert.equal(await f.plugin.executeFullSync("idle"), true);
+    const accountPatch = f.requests.find(request => request.method === "patch" && request.url === "/users/@me");
+    assert(Object.hasOwn(accountPatch.body, "global_name"));
+    assert.equal(accountPatch.body.global_name, null);
+
+    f.account.global_name = null;
+    const alreadyReset = fixture();
+    alreadyReset.account.global_name = null;
+    alreadyReset.plugin.settings.profiles.idle = {
+        displayName: "", resetDisplayName: true, avatar: null, statusText: "idle text"
+    };
+    assert.equal(await alreadyReset.plugin.executeFullSync("idle"), true);
+    assert.equal(alreadyReset.requests.some(request => request.method === "patch" && request.url === "/users/@me"), false);
+});
+
+test("per-status Fields choices skip unchecked account fields and status text", async () => {
+    const f = fixture();
+    const profile = f.plugin.settings.profiles.dnd;
+    profile.fields = {
+        displayName: false,
+        avatar: true,
+        avatarDecoration: false,
+        nameplate: false,
+        statusText: false
+    };
+    const body = f.plugin.buildAccountPatchBody(profile, { ...f.account }, "dnd");
+    assert.equal(Object.hasOwn(body, "global_name"), false);
+    assert.equal(body.avatar, profile.avatar);
+    assert.equal(f.plugin.profileHasWrites("dnd"), true);
+
+    f.plugin.desiredStatus = "dnd";
+    assert.equal(await f.plugin.executeFullSync("dnd", { changePresence: true, userRequested: true }), true);
+    const settings = f.requests.filter(request => request.method === "patch" && request.url === "/users/@me/settings").at(-1);
+    assert.deepEqual(settings.body, { status: "dnd" });
+    assert.equal(f.plugin.lastHandledStatus, "dnd");
+});
+
+test("saving a field that a status disables does not trigger a sync", async () => {
+    const f = fixture();
+    f.plugin.settings.profiles.online.fields = {
+        displayName: false,
+        avatar: true,
+        avatarDecoration: true,
+        nameplate: true,
+        statusText: true
+    };
+    f.plugin.desiredStatus = "online";
+    f.plugin.profileSaved("online", "displayName");
+    await settle();
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.plugin.pendingAutoSync, null);
+    assert(f.logs.some(entry => entry.event === "Preset saved; field disabled"));
+});
+
+test("a status with no enabled account fields does not wait for a profile cooldown", async () => {
+    const f = fixture();
+    f.plugin.settings.profiles.idle.fields = {
+        displayName: false,
+        avatar: false,
+        avatarDecoration: false,
+        nameplate: false,
+        statusText: true
+    };
+    f.plugin.serverCooldownUntil = Date.now() + 60_000;
+    const action = statusAction(f);
+    f.plugin.showStatusCooldown = () => assert.fail("No profile write means no strict hold");
+    await action.update("idle");
+    await settle();
+    assert.equal(action.writes, 1, "the status and enabled text apply immediately");
+    assert.equal(f.plugin.pendingStatusRequest, null);
+    assert.equal(f.plugin.lastHandledStatus, "idle");
+    assert.equal(f.requests.some(request => request.method === "patch" && request.url === "/users/@me"), false);
+    const settings = f.requests.filter(request => request.method === "patch" && request.url === "/users/@me/settings").at(-1);
+    assert.equal(settings.body.status, "idle");
+    assert.equal(settings.body.custom_status.text, "idle text");
+});
+
+test("every bucket has independent display name, PFP, decoration, and nameplate values", () => {
+    const f = fixture();
+    const user = {
+        id: "test-user", global_name: "Current", avatar: "current",
+        avatar_decoration_data: { sku_id: "current-decoration" },
+        collectibles: { nameplate: { sku_id: "current-nameplate" } }
+    };
+    const bodies = {};
+    for (const status of ["online", "idle", "dnd", "invisible"]) {
+        f.plugin.settings.profiles[status] = {
+            displayName: `${status} distinct`,
+            avatar: `data:image/png;base64,${status}-distinct`,
+            avatarDecorationSku: `${status}-decoration`,
+            nameplateSku: `${status}-nameplate`,
+            statusText: `${status} text`
+        };
+        f.plugin.lastAppliedAvatar = null;
+        bodies[status] = f.plugin.buildAccountPatchBody(f.plugin.settings.profiles[status], user);
+    }
+    for (const status of Object.keys(bodies)) {
+        assert.equal(bodies[status].global_name, `${status} distinct`);
+        assert.equal(bodies[status].avatar, `data:image/png;base64,${status}-distinct`);
+        assert.equal(bodies[status].avatar_decoration_sku_id, `${status}-decoration`);
+        assert.equal(bodies[status].nameplate_sku_id, `${status}-nameplate`);
+    }
+    assert.equal(new Set(Object.values(bodies).map(body => body.global_name)).size, 4);
 });
