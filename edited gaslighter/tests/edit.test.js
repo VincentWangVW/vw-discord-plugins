@@ -1,0 +1,96 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const Plugin = require("../EditedGaslighter.plugin.js");
+
+const channelId = "100000000000000001";
+const userId = "100000000000000002";
+
+function fixture(t, patch) {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+    const messages = new Map();
+    const calls = [];
+    const listeners = new Map();
+    let currentUser = { id: userId };
+    const http = {
+        get() {},
+        async patch(options) {
+            calls.push(options);
+            return patch?.() || { status: 200 };
+        }
+    };
+    global.BdApi = {
+        Data: { load: () => true, save() {} },
+        Webpack: {
+            getStore: name => name === "UserStore" ? { getCurrentUser: () => currentUser }
+                : { getMessage: (_channelId, id) => messages.get(id) },
+            getByKeys: () => ({
+                subscribe: (type, callback) => listeners.set(type, callback),
+                unsubscribe: type => listeners.delete(type), dispatch() {}
+            }),
+            getBySource: () => ({ http })
+        }
+    };
+    const plugin = new Plugin();
+    plugin.start();
+    t.after(() => plugin.stop());
+    const send = (number, overrides = {}, event = {}) => {
+        const id = `${100000000000000000n + BigInt(number)}`;
+        const message = { id, channel_id: channelId, author: { id: userId }, type: 0, content: "sounds good", ...overrides };
+        messages.set(id, message);
+        listeners.get("MESSAGE_CREATE")({ message, ...event });
+        return message;
+    };
+    return { plugin, listeners, calls, messages, send, logOut: () => { currentUser = null; } };
+}
+
+test("a confirmed own message is invisibly edited once after five seconds", async t => {
+    const f = fixture(t);
+    const message = f.send(101);
+    f.send(101);
+    t.mock.timers.tick(4_999);
+    assert.equal(f.calls.length, 0);
+    t.mock.timers.tick(1);
+    assert.deepEqual(f.calls[0].body, { content: "sounds good\u200b" });
+    assert.equal(f.calls[0].url, `/channels/${channelId}/messages/${message.id}`);
+    assert.equal(f.calls.length, 1);
+});
+
+test("optimistic, incoming, manually edited, deleted, and cancelled messages are skipped", async t => {
+    const f = fixture(t);
+    f.send(101, {}, { optimistic: true });
+    f.send(102, { author: { id: "someone-else" } });
+    f.send(103, { content: "hello @everyone" });
+    const edited = f.send(104);
+    edited.content = "new text";
+    f.messages.delete(f.send(105).id);
+    t.mock.timers.tick(6000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.length, 0);
+    f.send(106);
+    f.plugin.setEnabled(false);
+    t.mock.timers.tick(6000);
+    assert.equal(f.calls.length, 0);
+});
+
+test("rate limiting drops queued messages and blocks new ones until the deadline", async t => {
+    const f = fixture(t, () => ({ status: 429, body: '{"retry_after":3}' }));
+    f.send(101);
+    f.send(102);
+    t.mock.timers.tick(5000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.plugin.pending.size, 0);
+    f.send(103);
+    assert.equal(f.plugin.pending.size, 0);
+    t.mock.timers.tick(3000);
+    f.send(104);
+    t.mock.timers.tick(5000);
+    assert.equal(f.calls.length, 2);
+});
+
+test("a logout before the timer cancels the pending edit", t => {
+    const f = fixture(t);
+    f.send(101);
+    f.logOut();
+    t.mock.timers.tick(5000);
+    assert.equal(f.calls.length, 0);
+});
