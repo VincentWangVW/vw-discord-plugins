@@ -889,177 +889,61 @@ module.exports = class NameChangeTime {
         panel.className = "nct-panel";
         panel.innerHTML = `
             <style>
-                .nct-panel {
-                    box-sizing: border-box;
-                    width: 100%;
-                    max-width: 620px;
-                    color: var(--text-normal, #dbdee1);
-                    font-family: var(--font-primary, "gg sans", "Helvetica Neue", sans-serif);
-                    font-size: 14px;
-                    line-height: 1.45;
-                    padding: 16px;
-                }
-                .nct-card {
-                    background: var(--background-secondary, #2b2d31);
-                    border: 1px solid var(--background-modifier-accent, #3f4147);
-                    border-radius: 10px;
-                }
-                .nct-hero {
-                    text-align: center;
-                    padding: 26px 20px 22px;
-                    margin-bottom: 12px;
-                    background: linear-gradient(180deg, var(--background-secondary-alt, #313338), var(--background-secondary, #2b2d31));
-                }
-                .nct-kicker {
-                    color: var(--text-muted, #949ba4);
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: .08em;
-                    text-transform: uppercase;
-                    margin-bottom: 8px;
-                }
-                .nct-preview {
-                    color: var(--header-primary, #f2f3f5);
-                    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-                    font-size: clamp(22px, 5vw, 30px);
-                    font-weight: 700;
-                    line-height: 1.2;
-                    letter-spacing: .02em;
-                    font-variant-numeric: tabular-nums;
-                    transition: opacity .15s ease;
-                }
-                .nct-preview-off { opacity: .45; }
-                .nct-sub {
-                    color: var(--text-muted, #949ba4);
-                    font-size: 12px;
-                    margin-top: 8px;
-                }
-                .nct-body { padding: 14px 16px 12px; }
-                .nct-row {
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                    gap: 20px;
-                }
-                .nct-copy { min-width: 0; }
-                .nct-title {
-                    color: var(--header-primary, #f2f3f5);
-                    font-size: 15px;
-                    font-weight: 600;
-                }
-                .nct-desc {
-                    color: var(--text-muted, #949ba4);
-                    font-size: 12px;
-                    line-height: 1.45;
-                    margin-top: 3px;
-                }
-                .nct-switch {
-                    position: relative;
-                    display: inline-flex;
-                    width: 42px;
-                    height: 24px;
-                    flex: 0 0 auto;
-                    cursor: pointer;
-                }
-                .nct-switch input {
-                    position: absolute;
-                    opacity: 0;
-                    width: 0;
-                    height: 0;
-                }
-                .nct-switch-track {
-                    position: absolute;
-                    inset: 0;
-                    background: var(--interactive-muted, #4e5058);
-                    border-radius: 999px;
-                    transition: background .15s ease;
-                }
-                .nct-switch-track::after {
-                    content: "";
-                    position: absolute;
-                    top: 3px;
-                    left: 3px;
-                    width: 18px;
-                    height: 18px;
-                    border-radius: 50%;
-                    background: #fff;
-                    box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
-                    transition: transform .15s ease;
-                }
-                .nct-switch input:checked + .nct-switch-track { background: var(--brand-500, #5865f2); }
-                .nct-switch input:checked + .nct-switch-track::after { transform: translateX(18px); }
-                .nct-switch input:focus-visible + .nct-switch-track {
-                    outline: 2px solid var(--brand-500, #5865f2);
-                    outline-offset: 2px;
-                }
-                .nct-status {
-                    display: flex;
-                    align-items: center;
-                    gap: 7px;
-                    min-height: 18px;
-                    margin-top: 13px;
-                    color: var(--text-muted, #949ba4);
-                    font-size: 12px;
-                }
-                .nct-dot {
-                    width: 7px;
-                    height: 7px;
-                    border-radius: 50%;
-                    background: var(--text-muted, #80848e);
-                    flex: 0 0 auto;
-                }
-                .nct-dot-on { background: #23a55a; box-shadow: 0 0 0 3px rgba(35, 165, 90, .12); }
-                .nct-dot-warn { background: #f0b232; box-shadow: 0 0 0 3px rgba(240, 178, 50, .12); }
-                .nct-dot-off { background: var(--text-muted, #80848e); }
-                .nct-last {
-                    color: var(--text-muted, #949ba4);
-                    font-size: 11px;
-                    margin-top: 5px;
-                    padding-left: 14px;
-                }
-                .nct-foot {
-                    color: var(--text-muted, #949ba4);
-                    font-size: 12px;
-                    line-height: 1.5;
-                    padding: 12px 2px 0;
-                }
+                .nct-panel { padding: 16px; color: #dbdee1; font: 14px/1.45 var(--font-primary, "gg sans", "Helvetica Neue", sans-serif); text-transform: lowercase; }
+                .nct-section + .nct-section { margin-top: 18px; padding-top: 24px; border-top: 1px solid #3f4147; }
+                .nct-title { font-size: 16px; font-weight: 700; margin: 0 0 12px; color: #f2f3f5; }
+                .nct-card { min-width: 0; background: #2b2d31; border: 1px solid #3f4147; border-radius: 8px; padding: 14px; }
+                .nct-preview { color: #f2f3f5; font: 700 clamp(18px, 4vw, 24px)/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; text-transform: none; overflow-wrap: anywhere; }
+                .nct-preview-off { opacity: .65; }
+                .nct-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 8px; padding: 12px 14px; border-radius: 8px; background: rgba(88, 101, 242, .1); border: 1px solid rgba(88, 101, 242, .3); }
+                .nct-info { min-width: 0; }
+                .nct-label { font-size: 14px; font-weight: 600; color: #fff; }
+                .nct-desc { font-size: 12px; color: #b5bac1; margin: 2px 0 0; line-height: 1.4; }
+                .nct-row input[type=checkbox] { accent-color: #5865f2; width: 18px; height: 18px; flex: 0 0 auto; }
+                .nct-actions { display: flex; gap: 8px; margin: 6px 0 4px; }
+                .nct-input { flex: 1 1 auto; min-width: 0; box-sizing: border-box; background: #1e1f22; border: 1px solid #1e1f22; border-radius: 4px; padding: 9px 10px; color: #f2f3f5; font-size: 13px; text-transform: none; }
+                .nct-input:focus { outline: 1px solid #5865f2; border-color: #5865f2; }
+                .nct-btn { flex: 0 0 auto; background: #5865f2; color: #fff; border: none; border-radius: 4px; padding: 8px 12px; font-size: 12px; cursor: pointer; font-weight: 600; text-transform: lowercase; }
+                .nct-btn:hover { background: #4752c4; }
+                .nct-status { display: flex; align-items: baseline; gap: 7px; margin-top: 8px; }
+                .nct-dot { width: 7px; height: 7px; border-radius: 50%; background: #80848e; flex: 0 0 auto; }
+                .nct-dot-on { background: #23a55a; }
+                .nct-dot-warn { background: #f0b232; }
+                .nct-last { margin-left: 14px; text-transform: none; overflow-wrap: anywhere; }
+                .nct-foot { margin-top: 8px; }
             </style>
 
-            <div class="nct-card nct-hero">
-                <div class="nct-kicker">Date in display name</div>
-                <div class="nct-preview"></div>
-                <div class="nct-sub">Updates automatically every minute</div>
-            </div>
+            <section class="nct-section">
+                <h3 class="nct-title">Display name preview</h3>
+                <div class="nct-card">
+                    <div class="nct-preview"></div>
+                    <div class="nct-status nct-desc">
+                        <span class="nct-dot" aria-hidden="true"></span>
+                        <span class="nct-status-text"></span>
+                    </div>
+                    <p class="nct-last nct-desc" hidden></p>
+                </div>
+            </section>
 
-            <div class="nct-card nct-body">
+            <section class="nct-section">
+                <h3 class="nct-title">Clock settings</h3>
                 <div class="nct-row">
-                    <div class="nct-copy">
-                        <div class="nct-title">Show date in your name</div>
-                        <div class="nct-desc">Changes your real Discord display name. Turn it off to restore your saved name.</div>
+                    <div class="nct-info">
+                        <label class="nct-label" for="nct-enabled">Show date in your name</label>
+                        <p class="nct-desc" id="nct-enabled-desc">Updates your Discord display name every minute. Turn it off to restore your saved name.</p>
                     </div>
-                    <label class="nct-switch" aria-label="Show the date in your Discord display name">
-                        <input type="checkbox" id="nct-enabled">
-                        <span class="nct-switch-track"></span>
-                    </label>
+                    <input type="checkbox" id="nct-enabled" aria-describedby="nct-enabled-desc">
                 </div>
-                <form class="nct-timezone" style="margin-top:14px;">
-                    <label for="nct-zone">Time zone</label>
-                    <div style="display:flex; gap:8px; margin-top:4px;">
-                        <input type="text" id="nct-zone" placeholder="Use computer time zone" style="flex:1; min-width:0; padding:6px 8px; color:inherit; background:var(--background-primary, #202225); border:1px solid var(--background-modifier-accent, #3f4147); border-radius:4px;">
-                        <button type="submit" style="padding:6px 12px; border-radius:4px; background:var(--brand-500, #5865f2); color:white;">Apply</button>
+                <form class="nct-timezone nct-card">
+                    <label class="nct-label" for="nct-zone">Time zone</label>
+                    <div class="nct-actions">
+                        <input class="nct-input" type="text" id="nct-zone" placeholder="Use computer time zone" aria-describedby="nct-zone-desc">
+                        <button class="nct-btn" type="submit">Apply</button>
                     </div>
-                    <div class="nct-desc">Enter a time zone like America/Los_Angeles or leave it blank to follow your computer.</div>
+                    <p class="nct-desc" id="nct-zone-desc">Enter a time zone like <span style="text-transform: none;">America/Los_Angeles</span> or leave it blank to follow your computer.</p>
                 </form>
-                <div class="nct-status">
-                    <span class="nct-dot"></span>
-                    <span class="nct-status-text"></span>
-                </div>
-                <div class="nct-last"></div>
-            </div>
-
-            <div class="nct-foot">
-                Discord can pause profile changes when its rate limit is reached. The plugin waits and retries automatically.
-            </div>
+                <p class="nct-foot nct-desc">If Discord rate-limits profile changes, the clock waits and retries automatically.</p>
+            </section>
         `;
 
         const enabledInput = panel.querySelector("#nct-enabled");

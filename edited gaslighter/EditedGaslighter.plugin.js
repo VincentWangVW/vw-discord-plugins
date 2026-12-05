@@ -156,19 +156,35 @@ module.exports = class EditedGaslighter {
     }
 
     getSettingsPanel() {
-        const panel = document.createElement("section");
-        panel.style.padding = "16px";
-        const label = document.createElement("label");
-        const toggle = document.createElement("input");
-        toggle.type = "checkbox";
+        const panel = document.createElement("div");
+        panel.className = "eg-panel";
+        panel.innerHTML = `
+            <style>
+                .eg-panel { padding: 16px; color: #dbdee1; font: 14px/1.45 var(--font-primary, "gg sans", "Helvetica Neue", sans-serif); text-transform: lowercase; }
+                .eg-title { font-size: 16px; font-weight: 700; margin: 0 0 12px; color: #f2f3f5; }
+                .eg-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 8px; padding: 12px 14px; border-radius: 8px; background: rgba(88, 101, 242, .1); border: 1px solid rgba(88, 101, 242, .3); }
+                .eg-info { min-width: 0; }
+                .eg-label { font-size: 14px; font-weight: 600; color: #fff; }
+                .eg-desc { font-size: 12px; color: #b5bac1; margin: 2px 0 0; line-height: 1.4; }
+                .eg-row input[type=checkbox] { accent-color: #5865f2; width: 18px; height: 18px; flex: 0 0 auto; }
+            </style>
+            <section>
+                <h3 class="eg-title">Message edits</h3>
+                <div class="eg-row">
+                    <div class="eg-info">
+                        <label class="eg-label" for="eg-enabled">Add an edited tag to my new messages</label>
+                        <p class="eg-desc" id="eg-enabled-desc">Adds an invisible character as soon as Discord confirms the send. Turning this off cancels pending edits.</p>
+                    </div>
+                    <input type="checkbox" id="eg-enabled" aria-describedby="eg-enabled-desc">
+                </div>
+                <p class="eg-desc" id="eg-unavailable" hidden>Discord’s message modules are unavailable. Reload Discord to reconnect.</p>
+            </section>
+        `;
+
+        const toggle = panel.querySelector("#eg-enabled");
         toggle.checked = this.enabled;
         toggle.addEventListener("change", () => this.setEnabled(toggle.checked));
-        label.append(toggle, " Add an edited tag to my new messages");
-        const hint = document.createElement("p");
-        hint.textContent = this.running
-            ? "Adds an invisible character as soon as Discord confirms the send. Turning this off cancels pending edits."
-            : "Discord’s message modules are unavailable. Reload Discord to reconnect.";
-        panel.append(label, hint);
+        panel.querySelector("#eg-unavailable").hidden = this.running;
         return panel;
     }
 };

@@ -280,54 +280,86 @@ module.exports = class FirstWordReactions {
     }
 
     getSettingsPanel() {
-        const panel = document.createElement("section");
-        panel.style.cssText = "display:grid;gap:12px;padding:16px";
-        const toggle = (text, checked, change) => {
-            const label = document.createElement("label");
-            const input = document.createElement("input");
-            input.type = "checkbox";
-            input.checked = checked;
-            input.addEventListener("change", () => change(input.checked));
-            label.append(input, " ", text);
-            panel.append(label);
+        const panel = document.createElement("div");
+        panel.className = "fwr-panel";
+        panel.innerHTML = `
+            <style>
+                .fwr-panel { padding: 16px; color: #dbdee1; font: 14px/1.45 var(--font-primary, "gg sans", "Helvetica Neue", sans-serif); text-transform: lowercase; }
+                .fwr-section + .fwr-section { margin-top: 18px; padding-top: 24px; border-top: 1px solid #3f4147; }
+                .fwr-title { font-size: 16px; font-weight: 700; margin: 0 0 12px; color: #f2f3f5; }
+                .fwr-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 8px; background: #2b2d31; padding: 12px 14px; border-radius: 8px; }
+                .fwr-primary { background: rgba(88, 101, 242, .1); border: 1px solid rgba(88, 101, 242, .3); }
+                .fwr-info { min-width: 0; }
+                .fwr-label { font-size: 14px; font-weight: 600; color: #fff; }
+                .fwr-desc { font-size: 12px; color: #b5bac1; margin: 2px 0 0; line-height: 1.4; }
+                .fwr-row input[type=checkbox] { accent-color: #5865f2; width: 18px; height: 18px; flex: 0 0 auto; }
+                .fwr-choice { flex-wrap: wrap; gap: 8px 18px; }
+                .fwr-select { box-sizing: border-box; max-width: 100%; background: #1e1f22; border: 1px solid #1e1f22; border-radius: 4px; padding: 8px 9px; color: #f2f3f5; color-scheme: dark; font-size: 12px; cursor: pointer; }
+                .fwr-select:focus, .fwr-bank summary:focus-visible { outline: 1px solid #5865f2; }
+                .fwr-bank { background: #2b2d31; border: 1px solid #3f4147; border-radius: 8px; padding: 14px; }
+                .fwr-bank summary { cursor: pointer; }
+                .fwr-entries { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr)); gap: 8px; margin: 12px 0 0; }
+                .fwr-entry { background: #1e1f22; border-radius: 4px; padding: 6px 8px; overflow-wrap: anywhere; }
+                .fwr-entry dt { color: #f2f3f5; font-size: 12px; font-weight: 600; text-transform: uppercase; }
+                .fwr-entry dd { margin: 0; }
+            </style>
+            <section class="fwr-section">
+                <h3 class="fwr-title">Reactions</h3>
+                <div class="fwr-row fwr-primary">
+                    <div class="fwr-info">
+                        <label class="fwr-label" for="fwr-enabled">React with the first word</label>
+                        <p class="fwr-desc" id="fwr-enabled-desc">Spell the first word with emoji. The 🔤 button in the composer also turns this on or off.</p>
+                    </div>
+                    <input type="checkbox" id="fwr-enabled" aria-describedby="fwr-enabled-desc">
+                </div>
+                <div class="fwr-row fwr-choice">
+                    <label class="fwr-label" for="fwr-dm-scope">Direct messages</label>
+                    <select class="fwr-select" id="fwr-dm-scope">
+                        <option value="off">off</option>
+                        <option value="open">only the open DM</option>
+                        <option value="all">all incoming DMs</option>
+                    </select>
+                </div>
+                <div class="fwr-row">
+                    <div class="fwr-info">
+                        <label class="fwr-label" for="fwr-active-server">React in the currently open server</label>
+                        <p class="fwr-desc" id="fwr-server-desc">Covers incoming messages across the server you’re viewing.</p>
+                    </div>
+                    <input type="checkbox" id="fwr-active-server" aria-describedby="fwr-server-desc">
+                </div>
+                <p class="fwr-desc" id="fwr-unavailable" hidden>Discord’s message modules are unavailable. Reload Discord to reconnect.</p>
+            </section>
+            <section class="fwr-section">
+                <details class="fwr-bank">
+                    <summary class="fwr-label">Letter emoji bank</summary>
+                    <dl class="fwr-entries"></dl>
+                </details>
+            </section>
+        `;
+
+        const bindToggle = (selector, key) => {
+            const input = panel.querySelector(selector);
+            input.checked = this.settings[key];
+            input.addEventListener("change", () => this.configure({ [key]: input.checked }));
             return input;
         };
-        this.panelToggle = toggle("React with the first word", this.settings.enabled, enabled => this.configure({ enabled }));
-
-        const dmLabel = document.createElement("label");
-        const dmScope = document.createElement("select");
-        for (const [value, text] of [["off", "off"], ["open", "only the open DM"], ["all", "all incoming DMs"]]) {
-            const option = document.createElement("option");
-            option.value = value;
-            option.textContent = text;
-            dmScope.append(option);
-        }
+        this.panelToggle = bindToggle("#fwr-enabled", "enabled");
+        bindToggle("#fwr-active-server", "activeServer");
+        const dmScope = panel.querySelector("#fwr-dm-scope");
         dmScope.value = this.settings.dmScope;
         dmScope.addEventListener("change", () => this.configure({ dmScope: dmScope.value }));
-        dmLabel.append("Direct messages ", dmScope);
-        panel.append(dmLabel);
-        toggle("React in the currently open server", this.settings.activeServer, activeServer => this.configure({ activeServer }));
-        const bank = document.createElement("details");
-        const bankTitle = document.createElement("summary");
-        bankTitle.textContent = "Letter emoji bank";
-        const entries = document.createElement("dl");
-        entries.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:6px 12px;margin:8px 0 0";
+        panel.querySelector("#fwr-unavailable").hidden = this.running;
+
+        const entries = panel.querySelector(".fwr-entries");
         for (const [character, variants] of Object.entries(LETTER_LOOKALIKES)) {
             const entry = document.createElement("div");
+            entry.className = "fwr-entry";
             const letter = document.createElement("dt");
             const emojis = document.createElement("dd");
             letter.textContent = character.toUpperCase();
             emojis.textContent = [baseEmoji(character), ...variants].join(" ");
-            emojis.style.margin = "0";
             entry.append(letter, emojis);
             entries.append(entry);
-        }
-        bank.append(bankTitle, entries);
-        panel.append(bank);
-        if (!this.running) {
-            const hint = document.createElement("p");
-            hint.textContent = "Discord’s message modules are unavailable. Reload Discord to reconnect.";
-            panel.append(hint);
         }
         return panel;
     }
