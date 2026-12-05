@@ -243,6 +243,21 @@ test("a header-only wait is honored after a resolved 429 and a clock restart", a
     assert.equal(restarted.state.cooldownUntil, deadline);
 });
 
+test("the clock honors the status switcher's shared limit but can outlive an avatar-only field limit", async () => {
+    const f = fixture();
+    f.plugin.stopped = false;
+    f.plugin.settings.enabled = true;
+    f.plugin.captureOriginalName();
+    const limit = { userId: f.user.id, until: Date.now() + 60_000, sharedUntil: Date.now() + 10_000 };
+    const load = f.data.load;
+    f.data.load = (plugin, key) => plugin === "StatusThemeSwitcher" && key === "profileCooldown" ? limit : load(plugin, key);
+    assert.equal(await f.plugin.pushDateName("12/04/2026 17:35 EST"), false);
+    assert.equal(f.requests.length, 0);
+    limit.sharedUntil = 0;
+    assert.equal(await f.plugin.pushDateName("12/04/2026 17:35 EST"), true);
+    assert.equal(f.requests.length, 1);
+});
+
 test("restoring preserves a manually chosen name and rejects mismatched response users", async () => {
     const f = fixture({ patch: req => ({ status: 200, body: { id: "other", global_name: req.body.global_name } }) });
     f.plugin.stopped = false;

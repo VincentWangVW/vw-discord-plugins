@@ -458,6 +458,41 @@ test("a nested status field limit retries only the settings write", async () => 
     assert.equal(f.plugin.serverCooldownUntil, 0);
 });
 
+test("the clock owns the name while the status switcher can still change its other fields", () => {
+    const f = fixture();
+    const previousData = BdApi.Data;
+    const previousPlugins = BdApi.Plugins;
+    BdApi.Plugins = { isEnabled: plugin => plugin === "NameChangeTime" };
+    BdApi.Data = { ...previousData, load: (plugin, key) =>
+        plugin === "NameChangeTime" && key === "settings" ? { enabled: true } : null };
+    try {
+        const profile = f.plugin.settings.profiles.online;
+        let body = f.plugin.buildAccountPatchBody(profile, f.account, "online");
+        assert.equal(Object.hasOwn(body, "global_name"), false);
+        assert.equal(body.avatar, profile.avatar);
+        BdApi.Plugins.isEnabled = () => false;
+        body = f.plugin.buildAccountPatchBody(profile, f.account, "online");
+        assert.equal(body.global_name, profile.displayName);
+    } finally {
+        BdApi.Data = previousData;
+        BdApi.Plugins = previousPlugins;
+    }
+});
+
+test("a shared account limit from the clock holds the profile without blocking ordinary settings", () => {
+    const f = fixture();
+    const previousData = BdApi.Data;
+    const deadline = Date.now() + 80_000;
+    BdApi.Data = { ...previousData, load: (plugin, key) =>
+        plugin === "NameChangeTime" && key === "profileCooldown" ? { userId: f.account.id, sharedUntil: deadline } : null };
+    try {
+        assert.equal(f.plugin.profileCooldownDeadline("dnd"), deadline);
+        assert.equal(f.plugin.settingsCooldownDeadline(), 0);
+    } finally {
+        BdApi.Data = previousData;
+    }
+});
+
 test("Change status only now applies the status and syncs the profile after the cooldown", async () => {
     const f = fixture();
     f.plugin.serverCooldownUntil = Date.now() + 60_000;

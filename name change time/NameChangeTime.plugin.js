@@ -2,7 +2,7 @@
  * @name NameChangeTime
  * @author vw
  * @description Puts the current date and time in your Discord display name, updated every minute.
- * @version 3.1.0
+ * @version 3.1.1
  */
 
 module.exports = class NameChangeTime {
@@ -166,6 +166,29 @@ module.exports = class NameChangeTime {
         this.saveState();
     }
 
+    getCooldownUntil() {
+        try {
+            const saved = BdApi.Data.load("StatusThemeSwitcher", "profileCooldown");
+            if (this.state.userId && saved?.userId === this.state.userId) {
+                const deadline = value => Number.isFinite(value) ? value : 0;
+                return Math.max(this.state.cooldownUntil, deadline(saved.sharedUntil), deadline(saved.globalUntil));
+            }
+        } catch { /* The status switcher is optional. */ }
+        return this.state.cooldownUntil;
+    }
+
+    shareCooldown(deadline, global) {
+        if (!this.state.userId) return;
+        try {
+            const previous = BdApi.Data.load(this.pluginName, "profileCooldown");
+            const current = previous?.userId === this.state.userId ? previous : {};
+            const field = global ? "globalUntil" : "sharedUntil";
+            BdApi.Data.save(this.pluginName, "profileCooldown", {
+                ...current, userId: this.state.userId, [field]: Math.max(Number(current[field]) || 0, deadline)
+            });
+        } catch { /* Keep the clock's own persisted deadline if sharing fails. */ }
+    }
+
     /* -------------------------------------------------------------
      * Discord modules and the current user
      * ------------------------------------------------------------- */
@@ -237,7 +260,7 @@ module.exports = class NameChangeTime {
 
     handleWindowClose(context, args, original) {
         const closeNow = () => original.apply(context, args);
-        if (this.stopped || !this.state.dirty || Date.now() < this.state.cooldownUntil) return closeNow();
+        if (this.stopped || !this.state.dirty || Date.now() < this.getCooldownUntil()) return closeNow();
         if (this.closingApp) return this.closePromise || undefined;
 
         this.closingApp = true;
@@ -254,7 +277,7 @@ module.exports = class NameChangeTime {
     }
 
     async restoreBeforeClose({ timeoutMs = 2500, fireAndForget = false } = {}) {
-        if (!this.state.dirty || Date.now() < this.state.cooldownUntil) return false;
+        if (!this.state.dirty || Date.now() < this.getCooldownUntil()) return false;
         this.clearClockTimer();
         this.clearRestoreTimer();
         const task = this.restoreName({ silent: true, timeoutMs });
@@ -477,7 +500,7 @@ module.exports = class NameChangeTime {
         if (!this.state.userId) this.captureOriginalName();
         if (!this.state.userId) return;
 
-        if (Date.now() < this.state.cooldownUntil) return;
+        if (Date.now() < this.getCooldownUntil()) return;
 
         const name = this.formatDateName();
         if (name === this.state.lastAppliedName) return;
@@ -486,6 +509,7 @@ module.exports = class NameChangeTime {
 
     pushDateName(name) {
         if (this.inFlight) return this.inFlight;
+        if (this.stopped || !this.settings.enabled || Date.now() < this.getCooldownUntil()) return Promise.resolve(false);
 
         const generation = this.generation;
         this.state.dirty = true;
@@ -580,8 +604,8 @@ module.exports = class NameChangeTime {
                 return true;
             }
 
-            if (Date.now() < this.state.cooldownUntil) {
-                if (!this.stopped) this.scheduleRestoreRetry(this.state.cooldownUntil - Date.now() + 1000);
+            if (Date.now() < this.getCooldownUntil()) {
+                if (!this.stopped) this.scheduleRestoreRetry(this.getCooldownUntil() - Date.now() + 1000);
                 return false;
             }
 
@@ -680,6 +704,7 @@ module.exports = class NameChangeTime {
 
         this.state.cooldownUntil = Math.max(this.state.cooldownUntil, Date.now() + waitMs);
         this.saveState();
+        if (info.status === 429) this.shareCooldown(Date.now() + waitMs, info.global);
         if (source === "clock") this.scheduleNextMinute();
 
         console.warn(`[${this.pluginName}] ${source} failed ${JSON.stringify({
@@ -690,7 +715,7 @@ module.exports = class NameChangeTime {
 
         if (source === "restore") {
             if (!this.stopped && !this.settings.enabled) {
-                this.scheduleRestoreRetry(Math.max(waitMs, this.state.cooldownUntil - Date.now()) + 1000);
+                this.scheduleRestoreRetry(Math.max(waitMs, this.getCooldownUntil() - Date.now()) + 1000);
             }
             if (!options.silent) {
                 this.toast(`Could not restore your name yet. Retrying in ${this.formatDuration(waitMs)}.`, { type: "warning" });
@@ -762,6 +787,8 @@ module.exports = class NameChangeTime {
 
         return {
             status: Number.isFinite(status) ? status : 0,
+            global: body.global === true || this.readHeader(headers, "x-ratelimit-global") === "true"
+                || this.readHeader(headers, "x-ratelimit-scope") === "global",
             retryAfter: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 0,
             fieldRateLimit: error?.fieldRateLimit === true || errorsText.includes("RATE_LIMIT"),
             captchaRequired: Boolean(body.captcha_key || body.code === 60003),
@@ -803,7 +830,7 @@ module.exports = class NameChangeTime {
 
     getNextUpdateMs() {
         const now = Date.now();
-        return Math.max(60000 - (now % 60000) + 250, this.state.cooldownUntil - now);
+        return Math.max(60000 - (now % 60000) + 250, this.getCooldownUntil() - now);
     }
 
     getStatus() {
@@ -817,9 +844,9 @@ module.exports = class NameChangeTime {
         if (!this.http) return { text: "Waiting for Discord…", tone: "warn" };
         if (!this.state.userId) return { text: "Waiting for your Discord user…", tone: "warn" };
         if (this.inFlight) return { text: "Updating your display name…", tone: "on" };
-        if (Date.now() < this.state.cooldownUntil) {
+        if (Date.now() < this.getCooldownUntil()) {
             return {
-                text: `Paused — retrying in ${this.formatDuration(this.state.cooldownUntil - Date.now())}`,
+                text: `Paused — retrying in ${this.formatDuration(this.getCooldownUntil() - Date.now())}`,
                 tone: "warn"
             };
         }

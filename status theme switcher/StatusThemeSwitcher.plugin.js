@@ -2,7 +2,7 @@
  * @name StatusThemeSwitcher
  * @author vw
  * @description Switch your display name, avatar, avatar decoration, nameplate, and status with saved presence profiles.
- * @version 1.13.5
+ * @version 1.13.6
  */
 
 const PROFILE_FIELD_DEFINITIONS = [
@@ -16,7 +16,7 @@ const PROFILE_FIELD_DEFINITIONS = [
 module.exports = class StatusThemeSwitcher {
     constructor() {
         this.pluginName = "StatusThemeSwitcher";
-        this.pluginVersion = "1.13.5";
+        this.pluginVersion = "1.13.6";
         this.statusGuardUnpatch = null;
         this.statusGuardSource = null;
         this.closeGuardUnpatch = null;
@@ -52,6 +52,7 @@ module.exports = class StatusThemeSwitcher {
         this.activeSyncStatus = null;
         this.statusOnlyInProgress = false;
         this.serverCooldownUntil = 0;
+        this.sharedProfileCooldownUntil = 0;
         this.globalCooldownUntil = 0;
         this.estimatedCooldownMs = 0;
         this.seenRateLimitErrors = new WeakSet();
@@ -346,6 +347,7 @@ module.exports = class StatusThemeSwitcher {
 
     restoreProfileCooldown() {
         this.serverCooldownUntil = 0;
+        this.sharedProfileCooldownUntil = 0;
         this.globalCooldownUntil = 0;
         this.settingsCooldownUntil = 0;
         this.serverCooldownEstimated = false;
@@ -357,6 +359,7 @@ module.exports = class StatusThemeSwitcher {
             if (user && saved?.userId === user.id) {
                 const active = value => Number.isFinite(value) && value > Date.now() ? value : 0;
                 this.serverCooldownUntil = active(saved.until);
+                this.sharedProfileCooldownUntil = active(saved.sharedUntil);
                 this.globalCooldownUntil = active(saved.globalUntil);
                 this.settingsCooldownUntil = Math.max(active(saved.settingsUntil), this.globalCooldownUntil);
                 this.serverCooldownEstimated = saved.estimated === true;
@@ -376,7 +379,7 @@ module.exports = class StatusThemeSwitcher {
             if (user) BdApi.Data.save(this.pluginName, "profileCooldown", {
                 userId: user.id, until: this.serverCooldownUntil, estimated: this.serverCooldownEstimated,
                 estimatedMs: this.estimatedCooldownMs, settingsUntil: this.settingsCooldownUntil,
-                globalUntil: this.globalCooldownUntil
+                globalUntil: this.globalCooldownUntil, sharedUntil: this.sharedProfileCooldownUntil
             });
         } catch (error) {
             this.debugLog("Profile cooldown save failed", this.getErrorDiagnostics(error));
@@ -420,19 +423,9 @@ module.exports = class StatusThemeSwitcher {
             if (Number.isFinite(at) && at > 0) candidates.push(at);
         };
         add(this.pendingAutoSync?.dueAt);
-        if (this.pendingSettingsRetry) add(Math.max(this.pendingSettingsRetry.dueAt, this.settingsCooldownUntil));
+        if (this.pendingSettingsRetry) add(Math.max(this.pendingSettingsRetry.dueAt, this.settingsCooldownDeadline()));
         add(this.scheduledStatus?.dueAt);
         add(this.pendingStatusRequest?.nextAttemptAt);
-        if (candidates.length && this.serverCooldownUntil > now) {
-            // A pending profile write can only run after the confirmed limit.
-            const hasProfileWait = (this.pendingStatusRequest?.status
-                    && this.getProfileCooldownSeconds(this.pendingStatusRequest.status) > 0)
-                || (this.pendingAutoSync?.status
-                    && this.getProfileCooldownSeconds(this.pendingAutoSync.status) > 0)
-                || (this.scheduledStatus?.status
-                    && this.getProfileCooldownSeconds(this.scheduledStatus.status) > 0);
-            if (hasProfileWait) add(this.serverCooldownUntil + 25);
-        }
         if (!candidates.length) return;
         const dueAt = Math.min(...candidates);
         // A queue that is already due can be blocked by an in-flight sync.
@@ -462,10 +455,31 @@ module.exports = class StatusThemeSwitcher {
         this.drainSettingsRetry();
     }
 
+    clockCooldown() {
+        try {
+            const saved = BdApi.Data.load("NameChangeTime", "profileCooldown");
+            if (saved?.userId && saved.userId === this.getModules().UserStore?.getCurrentUser()?.id) return saved;
+        } catch { /* The name clock is optional. */ }
+        return null;
+    }
+
+    globalCooldownDeadline(clock = this.clockCooldown()) {
+        return Math.max(this.globalCooldownUntil, Number.isFinite(clock?.globalUntil) ? clock.globalUntil : 0);
+    }
+
+    profileCooldownDeadline(status = null) {
+        const clock = this.clockCooldown();
+        const global = this.globalCooldownDeadline(clock);
+        if (status && !this.profileHasWrites(status)) return global;
+        return Math.max(global, this.serverCooldownUntil, Number.isFinite(clock?.sharedUntil) ? clock.sharedUntil : 0);
+    }
+
+    settingsCooldownDeadline() {
+        return Math.max(this.settingsCooldownUntil, this.globalCooldownDeadline());
+    }
+
     getProfileCooldownSeconds(status = null) {
-        const until = status && !this.profileHasWrites(status) ? this.globalCooldownUntil
-            : Math.max(this.serverCooldownUntil, this.globalCooldownUntil);
-        return Math.max(0, Math.ceil((until - Date.now()) / 1000));
+        return Math.max(0, Math.ceil((this.profileCooldownDeadline(status) - Date.now()) / 1000));
     }
 
     shouldStrictlyHoldProfile(status) {
@@ -672,7 +686,7 @@ module.exports = class StatusThemeSwitcher {
         const sync = ++this.syncSequence;
 
         const writeNativeStatus = async () => {
-            if (this.globalCooldownUntil > Date.now()) return;
+            if (this.globalCooldownDeadline() > Date.now()) return;
             try {
                 await this.getUserSettingsModule()?.updateAsync("status", draft => {
                     if (!draft || typeof draft !== "object") return;
@@ -682,7 +696,7 @@ module.exports = class StatusThemeSwitcher {
                 this.debugLog("Close native status update failed", this.getErrorDiagnostics(error));
             }
         };
-        if (HTTP && this.settingsCooldownUntil <= Date.now()) {
+        if (HTTP && this.settingsCooldownDeadline() <= Date.now()) {
             const settingsBody = { status: "invisible" };
             if (this.syncFieldEnabled("invisible", "statusText") && profile) {
                 settingsBody.custom_status = this.buildCustomStatusPayload(profile);
@@ -747,7 +761,7 @@ module.exports = class StatusThemeSwitcher {
     }
 
     async applyNativePresence(status) {
-        if (this.globalCooldownUntil > Date.now()) return;
+        if (this.globalCooldownDeadline() > Date.now()) return;
         try {
             const settings = this.getUserSettingsModule();
             if (!settings || this.normalizeStatus(settings.getCurrentValue()?.status?.status?.value) === status) return;
@@ -892,7 +906,7 @@ module.exports = class StatusThemeSwitcher {
                 const existing = this.pendingStatusRequest;
                 const request = desiredRequest(existing);
                 request.strictHold = true;
-                request.nextAttemptAt = Math.max(this.serverCooldownUntil, this.globalCooldownUntil);
+                request.nextAttemptAt = this.profileCooldownDeadline(request.status);
                 request.waitingForProfile = true;
                 this.pendingStatusRequest = request;
                 this.debugLog("Status held for profile cooldown", {
@@ -959,7 +973,7 @@ module.exports = class StatusThemeSwitcher {
         if (seconds > 0 && (request.strictHold || this.shouldStrictlyHoldProfile(request.status))) {
             request.strictHold = true;
             request.waitingForProfile = true;
-            request.nextAttemptAt = Math.max(this.serverCooldownUntil, this.globalCooldownUntil);
+            request.nextAttemptAt = this.profileCooldownDeadline(request.status);
             this.scheduleSyncWake();
             this.debugLog("Status request still held", {
                 status: request.status, cooldownSeconds: seconds
@@ -1085,7 +1099,7 @@ module.exports = class StatusThemeSwitcher {
         const seconds = this.getProfileCooldownSeconds(pending.status);
         if (seconds > 0) {
             pending.waitingForProfile = true;
-            pending.dueAt = Math.max(this.serverCooldownUntil, this.globalCooldownUntil);
+            pending.dueAt = this.profileCooldownDeadline(pending.status);
             this.scheduleSyncWake();
             return;
         }
@@ -1270,7 +1284,7 @@ module.exports = class StatusThemeSwitcher {
         this.statusOnlyInProgress = true;
         const write = () => {
             if (this.stopped || generation !== this.syncGeneration || this.desiredStatus !== status) return null;
-            if (this.settingsCooldownUntil > Date.now()) {
+            if (this.settingsCooldownDeadline() > Date.now()) {
                 this.deferSettingsRetry(status, body, 1, true);
                 return null;
             }
@@ -1339,7 +1353,7 @@ module.exports = class StatusThemeSwitcher {
     }
 
     async apiRequest(HTTP, method, url, body, sync, options = {}) {
-        const globalWait = this.globalCooldownUntil - Date.now();
+        const globalWait = this.globalCooldownDeadline() - Date.now();
         if (globalWait > 0) {
             throw { status: 429, blockedByGlobal: true, body: { global: true, retry_after: globalWait / 1000 } };
         }
@@ -1651,7 +1665,7 @@ module.exports = class StatusThemeSwitcher {
     }
 
     deferSettingsRetry(status, body, attempt, catchUpProfile = false) {
-        const delay = Math.max(this.settingsCooldownUntil - Date.now(), 5000 * 3 ** (attempt - 1));
+        const delay = Math.max(this.settingsCooldownDeadline() - Date.now(), 5000 * 3 ** (attempt - 1));
         this.pendingSettingsRetry = { status, body, attempt, catchUpProfile, dueAt: Date.now() + delay };
         this.debugLog("Status settings retry queued", { status, attempt, delaySeconds: Math.ceil(delay / 1000) });
         this.scheduleSyncWake();
@@ -1665,7 +1679,7 @@ module.exports = class StatusThemeSwitcher {
             this.pendingSettingsRetry = null;
             return;
         }
-        if (Math.max(pending.dueAt, this.settingsCooldownUntil) > Date.now()) return;
+        if (Math.max(pending.dueAt, this.settingsCooldownDeadline()) > Date.now()) return;
         this.pendingSettingsRetry = null;
         const body = { ...pending.body };
         const profile = this.settings.profiles[pending.status];
@@ -1883,12 +1897,21 @@ module.exports = class StatusThemeSwitcher {
         return this.statusFieldEnabled(status, field);
     }
 
+    clockControlsDisplayName() {
+        try {
+            return BdApi.Plugins?.isEnabled?.("NameChangeTime") === true
+                && BdApi.Data.load("NameChangeTime", "settings")?.enabled === true;
+        } catch {
+            return false;
+        }
+    }
+
     profileHasWrites(status) {
         // A status whose preset has no account fields never writes the account,
         // so the profile cooldown must not block it.
         const profile = this.settings.profiles?.[status];
         if (!profile) return false;
-        return (this.syncFieldEnabled(status, "displayName")
+        return (this.syncFieldEnabled(status, "displayName") && !this.clockControlsDisplayName()
                 && (!!profile.displayName?.trim() || profile.resetDisplayName === true))
             || (this.syncFieldEnabled(status, "avatar") && !!profile.avatar)
             || (this.syncFieldEnabled(status, "avatarDecoration")
@@ -1924,7 +1947,7 @@ module.exports = class StatusThemeSwitcher {
         // reset flag sends global_name:null so Discord falls back to @username.
         const name = profile.displayName?.trim();
         const currentName = user.global_name ?? user.globalName ?? null;
-        if (this.syncFieldEnabled(status, "displayName")) {
+        if (this.syncFieldEnabled(status, "displayName") && !this.clockControlsDisplayName()) {
             if (profile.resetDisplayName === true) {
                 if (currentName !== null) body.global_name = null;
             } else if (name && name !== currentName) {
@@ -2016,7 +2039,7 @@ module.exports = class StatusThemeSwitcher {
                     if (options.request) {
                         options.request.strictHold = true;
                         options.request.waitingForProfile = true;
-                        options.request.nextAttemptAt = Math.max(this.serverCooldownUntil, this.globalCooldownUntil);
+                        options.request.nextAttemptAt = this.profileCooldownDeadline(targetStatus);
                     } else if (automatic) {
                         this.deferAutoSync(targetStatus, changePresence, cooldown, options.autoAttempt || 0, true);
                     } else if (options.scheduled) {
@@ -2024,7 +2047,7 @@ module.exports = class StatusThemeSwitcher {
                         this.scheduledStatus = {
                             status: targetStatus,
                             fromStatus,
-                            dueAt: Math.max(this.serverCooldownUntil, this.globalCooldownUntil),
+                            dueAt: this.profileCooldownDeadline(targetStatus),
                             waitingForProfile: true,
                             attempt: options.scheduledAttempt || 0
                         };
@@ -2159,7 +2182,7 @@ module.exports = class StatusThemeSwitcher {
                 settingsBody.custom_status = this.buildCustomStatusPayload(profile);
             }
             if (Object.keys(settingsBody).length) {
-                if (this.settingsCooldownUntil > Date.now()) {
+                if (this.settingsCooldownDeadline() > Date.now()) {
                     this.deferSettingsRetry(targetStatus, settingsBody, 1);
                     return false;
                 }
@@ -2403,6 +2426,7 @@ module.exports = class StatusThemeSwitcher {
             const wait = limit.retryAfter * 1000 || Math.max(this.estimateProfileCooldownMs(),
                 Math.min(this.RATE_LIMIT_WINDOW_MS, this.estimatedCooldownMs * 2));
             const until = now + Math.ceil(wait);
+            if (limit.status === 429) this.sharedProfileCooldownUntil = Math.max(this.sharedProfileCooldownUntil, until);
             if (until >= this.serverCooldownUntil) {
                 this.serverCooldownUntil = until;
                 this.serverCooldownEstimated = !limit.retryAfter;

@@ -37,6 +37,8 @@ Discord describes display names as changeable minute to minute. Its public guida
 
 A server nickname still takes priority over your global display name in that server.
 
+While the clock is on, Status Theme Switcher lets the clock control the display name. The plugins share account-wide cooldowns for the same Discord account.
+
 ## Upgrading from an older clock version
 
 Older versions did not always save the original display name. If a leftover clock value such as `22:25:56` is detected, the plugin treats it as unknown instead of saving it as your real name. Turning the switch off will clear that leftover to your username.
