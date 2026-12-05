@@ -2,19 +2,29 @@
  * @name FirstWordReactions
  * @author vw
  * @description Spells the first word of incoming messages with emoji reactions in selected conversations.
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 const PLUGIN = "FirstWordReactions";
 const DM_SCOPES = ["off", "open", "all"];
 const SNOWFLAKE = /^\d{16,22}$/;
-const ALTERNATES = {
-    a: ["🅰️"], b: ["🅱️"], c: ["©️"], e: ["📧"], g: ["6️⃣"], i: ["ℹ️", "❕", "❗"],
-    l: ["1️⃣", "🏒"], m: ["Ⓜ️"], o: ["🅾️", "⭕", "🔘"], p: ["🅿️"], r: ["®️"],
-    s: ["💲"], t: ["✝️"], x: ["❎", "❌"], y: ["✌️"]
+const LETTER_LOOKALIKES = {
+    a: ["🅰️", "🔺"], b: ["🅱️", "8️⃣"], c: ["©️", "🌙"], d: ["🌗"],
+    e: ["📧", "3️⃣"], f: ["🚩"], g: ["6️⃣"], h: ["♓"],
+    i: ["ℹ️", "❕", "❗"], j: ["🎣"], k: ["🎋"], l: ["1️⃣", "🏒", "📏", "🦿"],
+    m: ["Ⓜ️", "〽️"], n: ["♑"], o: ["🅾️", "⭕", "🔘", "0️⃣", "⚪"], p: ["🅿️"],
+    q: ["🍭"], r: ["®️"], s: ["💲", "5️⃣"], t: ["✝️", "➕"],
+    u: ["🧲", "♉"], v: ["🔽", "♈"], w: ["〰️", "♒"], x: ["❎", "❌", "✖️"],
+    y: ["✌️"], z: ["2️⃣", "⚡"]
 };
+const MAX_REACTIONS_PER_WORD = 12;
 const WORD_GAP_MS = 3000;
 const REACTION_GAP_MS = 350;
+
+function baseEmoji(character) {
+    return /^[0-9]$/.test(character) ? character + "️⃣"
+        : String.fromCodePoint(0x1F1E6 + character.charCodeAt(0) - 97);
+}
 
 module.exports = class FirstWordReactions {
     constructor() {
@@ -25,6 +35,7 @@ module.exports = class FirstWordReactions {
         this.cooldownUntil = 0;
         this.nextWordAt = 0;
         this.seen = new Set();
+        this.unsupportedEmoji = new Set();
         this.channelCooldowns = new Map();
         this.onMessage = event => void this.reactToMessage(event).catch(() => {});
         this.toolbarButton = null;
@@ -66,6 +77,7 @@ module.exports = class FirstWordReactions {
         this.running = false;
         this.cancelWord();
         this.seen.clear();
+        this.unsupportedEmoji.clear();
         this.channelCooldowns.clear();
         this.observer?.disconnect();
         this.observer = null;
@@ -110,25 +122,20 @@ module.exports = class FirstWordReactions {
     }
 
     spell(word) {
-        if (!/^[a-z0-9]{1,12}$/.test(word)) return null;
+        const characters = word.match(/[a-z0-9]/g) || [];
+        // Keep a digit's own keycap available even if an earlier letter can
+        // use the same emoji as a lookalike.
+        const reserved = new Set(characters.map(baseEmoji));
         const used = new Set();
-        const choices = Array.from(word, character => {
-            if (/^[0-9]$/.test(character)) return [character + "️⃣"];
-            const letter = String.fromCodePoint(0x1F1E6 + character.charCodeAt(0) - 97);
-            return [letter, ...(ALTERNATES[character] || [])];
-        });
-        const select = index => {
-            if (index === choices.length) return [];
-            for (const emoji of choices[index]) {
-                if (used.has(emoji)) continue;
-                used.add(emoji);
-                const rest = select(index + 1);
-                if (rest) return [emoji, ...rest];
-                used.delete(emoji);
-            }
-            return null;
-        };
-        return select(0);
+        const available = emoji => !used.has(emoji) && !this.unsupportedEmoji.has(emoji);
+        for (const character of characters) {
+            const base = baseEmoji(character);
+            const emoji = available(base) ? base
+                : LETTER_LOOKALIKES[character]?.find(choice => available(choice) && !reserved.has(choice));
+            if (emoji) used.add(emoji);
+            if (used.size >= MAX_REACTIONS_PER_WORD) break;
+        }
+        return [...used];
     }
 
     isInScope(channelId) {
@@ -156,7 +163,7 @@ module.exports = class FirstWordReactions {
         const userId = this.users.getCurrentUser()?.id;
         if (!userId || message.author.id === userId || !this.isInScope(message.channel_id)) return;
         const emoji = this.spell(this.firstWord(message.content));
-        if (!emoji) return;
+        if (!emoji.length) return;
 
         this.busy = true;
         this.nextWordAt = now + WORD_GAP_MS;
@@ -170,20 +177,35 @@ module.exports = class FirstWordReactions {
                 if (i > 0) await this.pause();
                 if (!allowed()) return;
                 let response;
+                let requestFailed = false;
                 try {
                     response = await this.http.put({
                         url: `/channels/${message.channel_id}/messages/${message.id}/reactions/${encodeURIComponent(emoji[i])}/@me`,
                         retries: 0, timeout: 8000, failImmediatelyWhenRateLimited: true
                     });
                 } catch (error) {
-                    this.noteCooldown(error?.response ?? error, message.channel_id, userId);
-                    return;
+                    requestFailed = true;
+                    response = error?.response ?? error;
                 }
-                if (this.noteCooldown(response, message.channel_id, userId)
-                    || !response || response.ok === false || Number(response.status) >= 400) return;
+                if (this.noteCooldown(response, message.channel_id, userId)) return;
+                if (Number(response?.status) === 400 && this.isUnknownEmoji(response)) {
+                    this.unsupportedEmoji.add(emoji[i]);
+                    continue;
+                }
+                if (requestFailed || !response || response.ok === false || Number(response.status) >= 400) return;
             }
         } finally {
             this.busy = false;
+        }
+    }
+
+    isUnknownEmoji(response) {
+        try {
+            const raw = response.body ?? response.text;
+            const body = typeof raw === "string" ? JSON.parse(raw) : raw;
+            return Number(body?.code) === 10014;
+        } catch {
+            return false;
         }
     }
 
@@ -284,6 +306,23 @@ module.exports = class FirstWordReactions {
         dmLabel.append("Direct messages ", dmScope);
         panel.append(dmLabel);
         toggle("React in the currently open server", this.settings.activeServer, activeServer => this.configure({ activeServer }));
+        const bank = document.createElement("details");
+        const bankTitle = document.createElement("summary");
+        bankTitle.textContent = "Letter emoji bank";
+        const entries = document.createElement("dl");
+        entries.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:6px 12px;margin:8px 0 0";
+        for (const [character, variants] of Object.entries(LETTER_LOOKALIKES)) {
+            const entry = document.createElement("div");
+            const letter = document.createElement("dt");
+            const emojis = document.createElement("dd");
+            letter.textContent = character.toUpperCase();
+            emojis.textContent = [baseEmoji(character), ...variants].join(" ");
+            emojis.style.margin = "0";
+            entry.append(letter, emojis);
+            entries.append(entry);
+        }
+        bank.append(bankTitle, entries);
+        panel.append(bank);
         if (!this.running) {
             const hint = document.createElement("p");
             hint.textContent = "Discord’s message modules are unavailable. Reload Discord to reconnect.";

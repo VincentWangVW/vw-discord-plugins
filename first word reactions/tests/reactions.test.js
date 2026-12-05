@@ -65,7 +65,16 @@ test("spells hello with a separate reaction for the second L and handles formatt
     assert.equal(plugin.firstWord('  **Héllo** everyone'), "hello");
     assert.deepEqual(plugin.spell("hello"), ["🇭", "🇪", "🇱", "1️⃣", "🇴"]);
     assert.equal(plugin.firstWord("https://example.com hi"), "");
-    assert.equal(plugin.spell("abcdefghijklmnopqrstuvwxyz"), null);
+    assert.deepEqual(plugin.spell("abcdefghijklmnopqrstuvwxyz"),
+        ["🇦", "🇧", "🇨", "🇩", "🇪", "🇫", "🇬", "🇭", "🇮", "🇯", "🇰", "🇱"]);
+});
+
+test("spells as many repeated letters as the bank allows and continues with later letters", () => {
+    const plugin = new Plugin();
+    assert.deepEqual(plugin.spell("hellllllllooo"), ["🇭", "🇪", "🇱", "1️⃣", "🏒", "📏", "🦿", "🇴", "🅾️", "⭕"]);
+    assert.deepEqual(plugin.spell("ll1ooo0"), ["🇱", "🏒", "1️⃣", "🇴", "🅾️", "⭕", "0️⃣"]);
+    assert.deepEqual(plugin.spell("Ω字"), []);
+    assert.deepEqual(plugin.spell("a".repeat(200) + "z"), ["🇦", "🅰️", "🔺", "🇿"]);
 });
 
 test("the three DM modes and active-server selection have independent scopes", t => {
@@ -151,4 +160,19 @@ test("stops spelling when a successful reaction exhausts the bucket", async t =>
     await f.send();
     assert.equal(f.calls.length, 1);
     assert.equal(f.plugin.cooldownUntil, 4500);
+});
+
+test("skips an emoji Discord rejects and continues to the next letter", async t => {
+    const f = fixture(t, request => {
+        if (decodeURIComponent(request.url.split("/").at(-2)) === "🇭") {
+            throw { response: { status: 400, body: '{"code":10014}' } };
+        }
+    });
+    f.plugin.configure({ enabled: true });
+    const word = f.send();
+    await settle();
+    t.mock.timers.tick(350);
+    await word;
+    assert.deepEqual(f.calls.map(call => decodeURIComponent(call.url.split("/").at(-2))), ["🇭", "🇮"]);
+    assert.deepEqual(f.plugin.spell("hi"), ["♓", "🇮"]);
 });

@@ -1,13 +1,14 @@
 /**
  * @name EditedGaslighter
  * @author vw
- * @description Adds an invisible character to your new messages five seconds after sending.
- * @version 1.0.0
+ * @description Adds an invisible character to your new messages as soon as Discord confirms the send.
+ * @version 1.1.0
  */
 
 const PLUGIN = "EditedGaslighter";
 const MARK = "\u200B";
-const DELAY_MS = 5000;
+const CACHE_RECHECK_MS = 25;
+const MAX_CACHE_WAIT_MS = 250;
 const MIN_WRITE_GAP_MS = 500;
 const SNOWFLAKE = /^\d{16,22}$/;
 
@@ -75,9 +76,10 @@ module.exports = class EditedGaslighter {
             || this.seen.has(message.id) || Date.now() < this.cooldownUntil || this.pending.size >= 24) return;
         this.seen.add(message.id);
         if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value);
+        const now = Date.now();
         this.pending.set(message.id, {
             id: message.id, channelId: message.channel_id, authorId: message.author.id,
-            content: message.content, dueAt: Date.now() + DELAY_MS
+            content: message.content, queuedAt: now, dueAt: now
         });
         this.wake();
     }
@@ -103,27 +105,35 @@ module.exports = class EditedGaslighter {
         this.pending.delete(job.id);
         this.inFlight = true;
         try {
-            if (Date.now() - job.dueAt > 10_000) return;
+            const now = Date.now();
+            if (now - job.queuedAt > 10_000 || job.authorId !== this.users.getCurrentUser()?.id) return;
             const message = this.messages.getMessage(job.channelId, job.id);
-            if (!message || message.author?.id !== job.authorId || message.content !== job.content
-                || message.editedTimestamp || message.edited_timestamp
-                || job.authorId !== this.users.getCurrentUser()?.id) return;
-            this.nextWriteAt = Date.now() + MIN_WRITE_GAP_MS;
+            if (!message || (message.state && message.state !== "SENT")) {
+                const cacheDeadline = job.queuedAt + MAX_CACHE_WAIT_MS;
+                if (now < cacheDeadline) {
+                    job.dueAt = Math.min(now + CACHE_RECHECK_MS, cacheDeadline);
+                    this.pending.set(job.id, job);
+                }
+                return;
+            }
+            if (message.author?.id !== job.authorId || message.content !== job.content
+                || message.editedTimestamp || message.edited_timestamp) return;
+            this.nextWriteAt = now + MIN_WRITE_GAP_MS;
             const response = await this.http.patch({
                 url: `/channels/${job.channelId}/messages/${job.id}`,
                 body: { content: job.content + MARK },
                 retries: 0, timeout: 8000, failImmediatelyWhenRateLimited: true
             });
-            this.handleRateLimit(response);
+            this.handleRateLimit(response, job.authorId);
         } catch (error) {
-            this.handleRateLimit(error?.response ?? error);
+            this.handleRateLimit(error?.response ?? error, job.authorId);
         } finally {
             this.inFlight = false;
             this.wake();
         }
     }
 
-    handleRateLimit(response) {
+    handleRateLimit(response, userId) {
         const status = Number(response?.status);
         let body = response?.body;
         if (typeof body === "string") {
@@ -140,7 +150,7 @@ module.exports = class EditedGaslighter {
             .find(value => Number.isFinite(value) && value > 0) || 30;
         this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + Math.ceil(seconds * 1000));
         this.clearPending();
-        BdApi.Data.save(PLUGIN, "cooldown", { userId: this.users.getCurrentUser()?.id, until: this.cooldownUntil });
+        BdApi.Data.save(PLUGIN, "cooldown", { userId, until: this.cooldownUntil });
     }
 
     getSettingsPanel() {
@@ -154,7 +164,7 @@ module.exports = class EditedGaslighter {
         label.append(toggle, " Add an edited tag to my new messages");
         const hint = document.createElement("p");
         hint.textContent = this.running
-            ? "Adds an invisible character after five seconds. Turning this off cancels pending edits."
+            ? "Adds an invisible character as soon as Discord confirms the send. Turning this off cancels pending edits."
             : "Discord’s message modules are unavailable. Reload Discord to reconnect.";
         panel.append(label, hint);
         return panel;

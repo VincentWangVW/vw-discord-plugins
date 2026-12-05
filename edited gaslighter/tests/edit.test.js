@@ -43,16 +43,40 @@ function fixture(t, patch) {
     return { plugin, listeners, calls, messages, send, logOut: () => { currentUser = null; } };
 }
 
-test("a confirmed own message is invisibly edited once after five seconds", async t => {
+test("a confirmed own message is invisibly edited once on the next event-loop turn", t => {
     const f = fixture(t);
     const message = f.send(101);
     f.send(101);
-    t.mock.timers.tick(4_999);
     assert.equal(f.calls.length, 0);
-    t.mock.timers.tick(1);
+    t.mock.timers.tick(0);
     assert.deepEqual(f.calls[0].body, { content: "sounds good\u200b" });
     assert.equal(f.calls[0].url, `/channels/${channelId}/messages/${message.id}`);
     assert.equal(f.calls.length, 1);
+});
+
+test("briefly waits for Discord's message store when confirmation comes first", t => {
+    const f = fixture(t);
+    const message = f.send(101);
+    f.messages.delete(message.id);
+    t.mock.timers.tick(0);
+    assert.equal(f.calls.length, 0);
+    f.messages.set(message.id, message);
+    t.mock.timers.tick(25);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].body.content, "sounds good\u200b");
+});
+
+test("only a burst waits for the 500 ms spacing between edits", async t => {
+    const f = fixture(t);
+    f.send(101);
+    f.send(102);
+    t.mock.timers.tick(0);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.length, 1);
+    t.mock.timers.tick(499);
+    assert.equal(f.calls.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(f.calls.length, 2);
 });
 
 test("optimistic, incoming, manually edited, deleted, and cancelled messages are skipped", async t => {
@@ -63,12 +87,13 @@ test("optimistic, incoming, manually edited, deleted, and cancelled messages are
     const edited = f.send(104);
     edited.content = "new text";
     f.messages.delete(f.send(105).id);
-    t.mock.timers.tick(6000);
+    t.mock.timers.tick(0);
     await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(250);
     assert.equal(f.calls.length, 0);
     f.send(106);
     f.plugin.setEnabled(false);
-    t.mock.timers.tick(6000);
+    t.mock.timers.tick(0);
     assert.equal(f.calls.length, 0);
 });
 
@@ -76,14 +101,14 @@ test("rate limiting drops queued messages and blocks new ones until the deadline
     const f = fixture(t, () => ({ status: 429, body: '{"retry_after":3}' }));
     f.send(101);
     f.send(102);
-    t.mock.timers.tick(5000);
+    t.mock.timers.tick(0);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.plugin.pending.size, 0);
     f.send(103);
     assert.equal(f.plugin.pending.size, 0);
     t.mock.timers.tick(3000);
     f.send(104);
-    t.mock.timers.tick(5000);
+    t.mock.timers.tick(0);
     assert.equal(f.calls.length, 2);
 });
 
@@ -91,7 +116,7 @@ test("a logout before the timer cancels the pending edit", t => {
     const f = fixture(t);
     f.send(101);
     f.logOut();
-    t.mock.timers.tick(5000);
+    t.mock.timers.tick(0);
     assert.equal(f.calls.length, 0);
 });
 
@@ -101,9 +126,9 @@ test("an exhausted bucket on a successful edit drops later pending edits", async
     } }));
     f.send(101);
     f.send(102);
-    t.mock.timers.tick(5000);
+    t.mock.timers.tick(0);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.calls.length, 1);
     assert.equal(f.plugin.pending.size, 0);
-    assert.equal(f.plugin.cooldownUntil, 8250);
+    assert.equal(f.plugin.cooldownUntil, 3250);
 });
