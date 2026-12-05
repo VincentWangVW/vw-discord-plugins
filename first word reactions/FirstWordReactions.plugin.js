@@ -176,37 +176,39 @@ module.exports = class FirstWordReactions {
                         retries: 0, timeout: 8000, failImmediatelyWhenRateLimited: true
                     });
                 } catch (error) {
-                    this.handleRejection(error?.response ?? error, message.channel_id, userId);
+                    this.noteCooldown(error?.response ?? error, message.channel_id, userId);
                     return;
                 }
-                if (!response || response.ok === false || Number(response.status) >= 400) {
-                    this.handleRejection(response, message.channel_id, userId);
-                    return;
-                }
+                if (this.noteCooldown(response, message.channel_id, userId)
+                    || !response || response.ok === false || Number(response.status) >= 400) return;
             }
         } finally {
             this.busy = false;
         }
     }
 
-    handleRejection(response, channelId, userId) {
+    noteCooldown(response, channelId, userId) {
         const status = Number(response?.status);
         if (status === 403) {
             this.channelCooldowns.set(channelId, Date.now() + 60_000);
             if (this.channelCooldowns.size > 64) this.channelCooldowns.delete(this.channelCooldowns.keys().next().value);
         }
-        if (status !== 429) return;
-        let body = response.body;
+        let body = response?.body;
         if (typeof body === "string") {
             try { body = JSON.parse(body); } catch { body = null; }
         }
-        const headers = response.headers;
-        const header = typeof headers?.get === "function" ? headers.get("retry-after")
-            : Object.entries(headers || {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
-        const seconds = [body?.retry_after, response.retryAfter, header].map(Number)
+        const headers = response?.headers;
+        const header = name => typeof headers?.get === "function" ? headers.get(name)
+            : Object.entries(headers || {}).find(([key]) => key.toLowerCase() === name)?.[1];
+        const remaining = header("x-ratelimit-remaining");
+        const reset = Number(header("x-ratelimit-reset-after"));
+        const exhausted = (remaining === "0" || remaining === 0) && Number.isFinite(reset) && reset > 0;
+        if (status !== 429 && !exhausted) return false;
+        const seconds = [body?.retry_after, response?.retryAfter, header("retry-after"), reset].map(Number)
             .find(value => Number.isFinite(value) && value > 0) || 30;
         this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + Math.ceil(seconds * 1000));
         BdApi.Data.save(PLUGIN, "cooldown", { userId, until: this.cooldownUntil });
+        return true;
     }
 
     observeComposer() {

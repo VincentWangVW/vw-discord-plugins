@@ -142,3 +142,13 @@ test("honors Retry-After and drops the rest of a rate-limited word", async t => 
     await f.send(DM, { id: "100000000000000097" });
     assert.equal(f.calls.length, 2);
 });
+
+test("stops spelling when a successful reaction exhausts the bucket", async t => {
+    const f = fixture(t, () => ({ status: 204, headers: {
+        "X-RateLimit-Remaining": 0, "X-RateLimit-Reset-After": "3.5"
+    } }));
+    f.plugin.configure({ enabled: true });
+    await f.send();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.plugin.cooldownUntil, 4500);
+});

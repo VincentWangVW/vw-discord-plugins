@@ -1360,7 +1360,8 @@ module.exports = class StatusThemeSwitcher {
         let response;
         try {
             response = await HTTP[method]({
-                url, ...(body ? { body } : {}), retries: 0, timeout: options.requestTimeout ?? 15000
+                url, ...(body ? { body } : {}), retries: 0, timeout: options.requestTimeout ?? 15000,
+                failImmediatelyWhenRateLimited: true
             });
         } catch (error) {
             // Some transports reject with a response whose body is still JSON text.
@@ -2398,7 +2399,8 @@ module.exports = class StatusThemeSwitcher {
         const headers = error?.headers ?? error?.response?.headers;
         const header = name => typeof headers?.get === "function" ? headers.get(name)
             : Object.entries(headers || {}).find(([key]) => key.toLowerCase() === name)?.[1];
-        const retryAfter = [body.retry_after, body.retryAfter, error?.retryAfter, header("retry-after")]
+        const retryAfter = [body.retry_after, body.retryAfter, error?.retryAfter, header("retry-after"),
+            header("x-ratelimit-reset-after")]
             .map(Number).find(value => Number.isFinite(value) && value > 0) || 0;
         const includesRateCode = node => !!node && typeof node === "object"
             && (typeof node.code === "string" && node.code.includes("RATE_LIMIT")

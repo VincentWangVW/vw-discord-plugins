@@ -1,7 +1,7 @@
 /**
  * @name NameChangeTime
  * @author vw
- * @description Puts the current date and time in your Discord display name, updated every minute.
+ * @description Puts the current date, time and timezone in your Discord display name.
  * @version 3.1.1
  */
 
@@ -54,8 +54,8 @@ module.exports = class NameChangeTime {
         this.closePromise = null;
         this.recentReloadTs = 0;
         this.loadSettings();
-        this.cleanupLegacyData();
         this.loadState();
+        this.cleanupLegacyData();
         this.resolveModules();
         this.clearClockTimer();
         this.clearRestoreTimer();
@@ -69,6 +69,13 @@ module.exports = class NameChangeTime {
 
     cleanupLegacyData() {
         try {
+            const legacy = BdApi.Data.load(this.pluginName, "rateLimit");
+            const deadline = Math.max(Number(legacy?.rateLimitedUntil) || 0, Number(legacy?.errorBackoffUntil) || 0);
+            if (this.state.userId && Number.isFinite(deadline) && deadline > this.state.cooldownUntil
+                && deadline > Date.now()) {
+                this.state.cooldownUntil = deadline;
+                this.saveState();
+            }
             if (typeof BdApi.Data.delete === "function") {
                 BdApi.Data.delete(this.pluginName, "rateLimit");
             }
@@ -543,7 +550,14 @@ module.exports = class NameChangeTime {
 
         this.state.lastAppliedName = applied;
         this.state.dirty = true;
-        this.state.cooldownUntil = 0;
+        const resetAfter = Number(this.readHeader(result.headers, "x-ratelimit-reset-after"));
+        const remaining = this.readHeader(result.headers, "x-ratelimit-remaining");
+        const exhausted = (remaining === 0 || remaining === "0") && Number.isFinite(resetAfter) && resetAfter > 0;
+        this.state.cooldownUntil = exhausted ? Date.now() + Math.ceil(resetAfter * 1000) : 0;
+        if (exhausted) {
+            this.shareCooldown(this.state.cooldownUntil, false);
+            this.scheduleNextMinute();
+        }
         this.cooldownNotified = false;
         this.applyServerUser(result.body);
         this.saveState();
@@ -691,7 +705,7 @@ module.exports = class NameChangeTime {
             throw error;
         }
 
-        return { status, body };
+        return { status, body, headers: response?.headers };
     }
 
     handleError(error, source, options = {}) {
@@ -776,7 +790,8 @@ module.exports = class NameChangeTime {
         const status = Number(error?.status ?? error?.response?.status ?? body.status ?? 0);
         const retryAfter = [
             body.retry_after, body.retryAfter, error?.retryAfter, error?.retry_after,
-            error?.response?.retryAfter, error?.response?.retry_after, this.readHeader(headers, "retry-after")
+            error?.response?.retryAfter, error?.response?.retry_after, this.readHeader(headers, "retry-after"),
+            this.readHeader(headers, "x-ratelimit-reset-after")
         ].map(Number).find(value => Number.isFinite(value) && value > 0) || 0;
         let errorsText = "";
         try {

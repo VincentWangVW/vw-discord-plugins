@@ -124,15 +124,19 @@ module.exports = class EditedGaslighter {
     }
 
     handleRateLimit(response) {
-        if (Number(response?.status) !== 429) return;
+        const status = Number(response?.status);
         let body = response?.body;
         if (typeof body === "string") {
             try { body = JSON.parse(body); } catch { body = null; }
         }
-        const headers = response.headers;
-        const header = typeof headers?.get === "function" ? headers.get("retry-after")
-            : Object.entries(headers || {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
-        const seconds = [body?.retry_after, response.retryAfter, header].map(Number)
+        const headers = response?.headers;
+        const header = name => typeof headers?.get === "function" ? headers.get(name)
+            : Object.entries(headers || {}).find(([key]) => key.toLowerCase() === name)?.[1];
+        const remaining = header("x-ratelimit-remaining");
+        const reset = Number(header("x-ratelimit-reset-after"));
+        const exhausted = (remaining === "0" || remaining === 0) && Number.isFinite(reset) && reset > 0;
+        if (status !== 429 && !exhausted) return;
+        const seconds = [body?.retry_after, response?.retryAfter, header("retry-after"), reset].map(Number)
             .find(value => Number.isFinite(value) && value > 0) || 30;
         this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + Math.ceil(seconds * 1000));
         this.clearPending();

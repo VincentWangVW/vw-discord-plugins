@@ -94,3 +94,16 @@ test("a logout before the timer cancels the pending edit", t => {
     t.mock.timers.tick(5000);
     assert.equal(f.calls.length, 0);
 });
+
+test("an exhausted bucket on a successful edit drops later pending edits", async t => {
+    const f = fixture(t, () => ({ status: 200, headers: {
+        "x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "2.25"
+    } }));
+    f.send(101);
+    f.send(102);
+    t.mock.timers.tick(5000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.plugin.pending.size, 0);
+    assert.equal(f.plugin.cooldownUntil, 8250);
+});
