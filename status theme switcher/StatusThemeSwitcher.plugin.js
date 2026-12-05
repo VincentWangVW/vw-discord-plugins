@@ -2,7 +2,7 @@
  * @name StatusThemeSwitcher
  * @author vw
  * @description Switch your display name, avatar, avatar decoration, nameplate, and status with saved presence profiles.
- * @version 1.13.6
+ * @version 1.13.7
  */
 
 const PROFILE_FIELD_DEFINITIONS = [
@@ -16,7 +16,7 @@ const PROFILE_FIELD_DEFINITIONS = [
 module.exports = class StatusThemeSwitcher {
     constructor() {
         this.pluginName = "StatusThemeSwitcher";
-        this.pluginVersion = "1.13.6";
+        this.pluginVersion = "1.13.7";
         this.statusGuardUnpatch = null;
         this.statusGuardSource = null;
         this.closeGuardUnpatch = null;
@@ -63,7 +63,7 @@ module.exports = class StatusThemeSwitcher {
         this.lastProfileStatus = null;
         this.lastObservedStatus = null;
         this.statusEchoGuard = null;
-        this.internalPresenceUpdaters = new WeakSet();
+        this.internalStatusUpdaters = new WeakSet();
         this.heartbeatInterval = null;
 
         // Custom AFK Activity tracking
@@ -684,23 +684,22 @@ module.exports = class StatusThemeSwitcher {
         const tasks = [];
         const requestTimeout = Math.max(500, timeoutMs - 200);
         const sync = ++this.syncSequence;
+        const settingsBody = { status: "invisible" };
+        if (this.syncFieldEnabled("invisible", "statusText") && profile) {
+            settingsBody.custom_status = this.buildCustomStatusPayload(profile);
+        }
 
         const writeNativeStatus = async () => {
             if (this.globalCooldownDeadline() > Date.now()) return;
             try {
-                await this.getUserSettingsModule()?.updateAsync("status", draft => {
-                    if (!draft || typeof draft !== "object") return;
-                    draft.status = { ...(draft.status || {}), value: "invisible" };
-                });
+                const settings = this.getUserSettingsModule();
+                if (settings) await this.writeNativeStatusSettings(settings, settingsBody, () => !this.stopped);
             } catch (error) {
                 this.debugLog("Close native status update failed", this.getErrorDiagnostics(error));
             }
         };
         if (HTTP && this.settingsCooldownDeadline() <= Date.now()) {
-            const settingsBody = { status: "invisible" };
-            if (this.syncFieldEnabled("invisible", "statusText") && profile) {
-                settingsBody.custom_status = this.buildCustomStatusPayload(profile);
-            }
+            // Start the request before unload can stop Discord's deferred save.
             tasks.push(this.apiRequest(HTTP, "patch", "/users/@me/settings", settingsBody, sync, { requestTimeout })
                 .then(() => {
                     this.lastObservedStatus = "invisible";
@@ -768,11 +767,53 @@ module.exports = class StatusThemeSwitcher {
             const update = draft => {
                 draft.status = { ...(draft.status || {}), value: status };
             };
-            this.internalPresenceUpdaters.add(update);
+            this.internalStatusUpdaters.add(update);
             await settings.updateAsync("status", update);
         } catch (error) {
             this.debugLog("Native presence update failed", this.getErrorDiagnostics(error));
         }
+    }
+
+    async writeNativeStatusSettings(settings, body, isCurrent) {
+        const update = draft => {
+            if (!isCurrent()) return false;
+            let changed = false;
+            if (body.status && draft.status?.value !== body.status) {
+                draft.status = { ...draft.status, value: body.status };
+                changed = true;
+            }
+            if (!Object.hasOwn(body, "custom_status")) return changed;
+
+            const text = body.custom_status?.text;
+            const current = draft.customStatus;
+            if (!text) {
+                if (current == null) return changed;
+                delete draft.customStatus;
+            } else {
+                if (current?.text === text && !current.emojiName && !current.label
+                    && Number(current.emojiId ?? 0) === 0 && Number(current.expiresAtMs ?? 0) === 0) return changed;
+                draft.customStatus = {
+                    text, emojiId: "0", emojiName: "", expiresAtMs: "0", createdAtMs: String(Date.now())
+                };
+            }
+            return true;
+        };
+        this.internalStatusUpdaters.add(update);
+        await settings.updateAsync("status", update, 0, error => {
+            this.debugLog("Native status settings save failed", this.getErrorDiagnostics(error));
+        });
+    }
+
+    async writeStatusSettings(HTTP, body, sync, isCurrent) {
+        if (!isCurrent()) return null;
+        const settings = Object.hasOwn(body, "custom_status") ? this.getUserSettingsModule() : null;
+        if (!settings) return this.apiRequest(HTTP, "patch", "/users/@me/settings", body, sync);
+
+        // Discord saves the whole status section. Updating its native draft keeps
+        // a pending presence save from restoring the previous custom status.
+        await this.writeNativeStatusSettings(settings, body, isCurrent);
+        this.debugLog("Native status settings updated", { sync });
+        return isCurrent() ? {} : null;
     }
 
     guardStatusUpdate(settings, context, args, original) {
@@ -783,7 +824,7 @@ module.exports = class StatusThemeSwitcher {
         };
         try {
             if (this.stopped || this.closingApp || args[0] !== "status" || typeof args[1] !== "function"
-                || this.internalPresenceUpdaters.has(args[1])) return callOriginal(args);
+                || this.internalStatusUpdaters.has(args[1])) return callOriginal(args);
             const current = settings.getCurrentValue()?.status;
             if (!current || typeof current !== "object") {
                 this.debugLog("Status guard skipped", { reason: "status settings unavailable" });
@@ -1272,23 +1313,21 @@ module.exports = class StatusThemeSwitcher {
         const baseStatus = this.getCurrentStatus() || this.lastObservedStatus || null;
         this.armStatusEchoGuard(status, baseStatus);
         this.debugLog("Status-only bypass requested", { status });
-        // Status-only changes go directly to the settings endpoint without
-        // touching the profile. Discord allows status updates even while the
-        // profile remains rate-limited. Keep the per-status custom text in
-        // sync at the same time.
+        // Status settings can apply while the account profile is rate-limited.
         const body = { status };
         const profile = this.settings.profiles?.[status];
         if (includeText && this.syncFieldEnabled(status, "statusText") && profile) {
             body.custom_status = this.buildCustomStatusPayload(profile);
         }
         this.statusOnlyInProgress = true;
+        const isCurrent = () => !this.stopped && generation === this.syncGeneration && this.desiredStatus === status;
         const write = () => {
-            if (this.stopped || generation !== this.syncGeneration || this.desiredStatus !== status) return null;
+            if (!isCurrent()) return null;
             if (this.settingsCooldownDeadline() > Date.now()) {
                 this.deferSettingsRetry(status, body, 1, true);
                 return null;
             }
-            return this.apiRequest(HTTP, "patch", "/users/@me/settings", body, ++this.syncSequence);
+            return this.writeStatusSettings(HTTP, body, ++this.syncSequence, isCurrent);
         };
         return (syncNative ? this.applyNativePresence(status).then(write) : Promise.resolve(write()))
             .then(response => {
@@ -1699,7 +1738,7 @@ module.exports = class StatusThemeSwitcher {
         try {
             if (body.status) this.armStatusEchoGuard(pending.status, this.getCurrentStatus());
             const { HTTP } = this.getModules();
-            await this.apiRequest(HTTP, "patch", "/users/@me/settings", body, ++this.syncSequence);
+            await this.writeStatusSettings(HTTP, body, ++this.syncSequence, isCurrent);
             if (!isCurrent()) return;
             this.lastHandledStatus = pending.catchUpProfile ? null : pending.status;
             if (body.status) this.lastObservedStatus = pending.status;
@@ -2148,9 +2187,7 @@ module.exports = class StatusThemeSwitcher {
                 this.debugLog("Sync superseded", { sync });
                 return false;
             }
-            // Apply the presence before writing the custom status. Discord's
-            // own status write persists the whole status section, including the
-            // old custom_status, so writing the text first would be overwritten.
+            // Let Discord apply the selected presence and its metadata first.
             if (options.applyPresence) {
                 stage = "presence";
                 // Re-arm at the moment of application: a queued request can
@@ -2166,17 +2203,15 @@ module.exports = class StatusThemeSwitcher {
                     if (!isCurrent()) return false;
                 }
             }
-            const stillWanted = !(automatic || options.userRequested || options.scheduled)
+            const stillWanted = () => !(automatic || options.userRequested || options.scheduled)
                 || this.desiredStatus === targetStatus;
-            if (!stillWanted) {
+            if (!stillWanted()) {
                 this.debugLog("Status write superseded", { sync, status: targetStatus, desired: this.desiredStatus });
                 return false;
             }
             stage = "status";
             const text = profile.statusText?.trim();
-            // Manual changes repeat the presence here so the server value is
-            // authoritative even if Discord's deferred status-section save is
-            // still catching up after the profile write.
+            // Explicit changes carry presence with the status message.
             if (changePresence || options.userRequested) settingsBody.status = targetStatus;
             const syncText = this.syncFieldEnabled(targetStatus, "statusText");
             if (syncText) {
@@ -2190,8 +2225,9 @@ module.exports = class StatusThemeSwitcher {
                 this.debugLog("Status request", {
                     sync, status: targetStatus, clearText: !text, syncText
                 });
-                const response = await this.apiRequest(HTTP, "patch", "/users/@me/settings", settingsBody, sync);
-                if (!isCurrent()) return false;
+                const response = await this.writeStatusSettings(HTTP, settingsBody, sync,
+                    () => isCurrent() && stillWanted());
+                if (!response || !isCurrent() || !stillWanted()) return false;
                 if (this.pendingSettingsRetry?.status === targetStatus) this.pendingSettingsRetry = null;
                 this.debugLog("Status response", { sync, httpStatus: typeof response.status === "number" ? response.status : null });
             } else {

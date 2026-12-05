@@ -553,7 +553,7 @@ test("a failed status write still applies the status so the profile stays in syn
     assert.equal(f.toasts.length, 0, "no bottom-right notification for a pending text retry");
 });
 
-test("the status write happens before the custom status text so Discord cannot revert it", async () => {
+test("the legacy settings fallback follows the native presence update", async () => {
     let writesWhenTextSent = null;
     const f = fixture({ patch: req => {
         if (req.url === "/users/@me/settings") {
@@ -573,6 +573,39 @@ test("the status write happens before the custom status text so Discord cannot r
     assert.deepEqual(textRequest.body.custom_status, {
         text: "dnd text", emoji_name: null, emoji_id: null, expires_at: null
     });
+});
+
+test("preset status text updates Discord's native draft alongside the selected presence", async () => {
+    const f = fixture();
+    const action = statusAction(f);
+    action.section.customStatus = {
+        text: "Old status", emojiId: "123", emojiName: "old", expiresAtMs: "1234567890"
+    };
+    action.settings.updateAsync = (category, updater) => f.plugin.guardStatusUpdate(
+        action.settings, null, [category, updater], action.original
+    );
+    f.plugin.getUserSettingsModule = () => action.settings;
+
+    await action.update("dnd");
+    await settle();
+    assert.equal(action.section.status.value, "dnd");
+    assert.equal(action.section.showCurrentGame, true);
+    const { createdAtMs, ...customStatus } = action.section.customStatus;
+    assert.deepEqual(customStatus, { text: "dnd text", emojiId: "0", emojiName: "", expiresAtMs: "0" });
+    assert.match(createdAtMs, /^\d+$/);
+    assert.equal(f.plugin.lastHandledStatus, "dnd");
+
+    f.plugin.settings.profiles.dnd.statusText = "  Edited status  ";
+    f.plugin.profileSaved("dnd", "statusText");
+    await settle();
+    assert.equal(action.section.customStatus.text, "Edited status");
+
+    f.plugin.settings.profiles.dnd.statusText = "  ";
+    f.plugin.profileSaved("dnd", "statusText");
+    await settle();
+    assert.equal(action.section.customStatus, undefined);
+    assert.equal(action.section.status.value, "dnd");
+    assert.equal(f.requests.some(request => request.url === "/users/@me/settings"), false);
 });
 
 test("feature toggles can skip the avatar, name, or status message independently", async () => {
@@ -1314,6 +1347,7 @@ test("closing falls back to Discord's native status action after the settings AP
     await f.plugin.applyInvisibleOnClose();
     assert.equal(nativeWrites, 1);
     assert.equal(section.status.value, "invisible");
+    assert.equal(section.customStatus.text, "invisible text");
 });
 
 test("closing during a profile cooldown still sets invisible status without opening popups", async () => {
@@ -1723,8 +1757,8 @@ test("returning from AFK ignores delayed Idle after Discord has already shown On
         getCurrentValue: () => ({ status: nativeStatus }),
         updateAsync(category, updater) {
             return f.plugin.guardStatusUpdate(native, native, [category, updater], (_category, update) => {
-                update(nativeStatus);
-                nativeWrites.push(nativeStatus.status.value);
+                if (update(nativeStatus) === false) return Promise.resolve();
+                nativeWrites.push([nativeStatus.status.value, nativeStatus.customStatus?.text]);
                 f.setPresence(nativeStatus.status.value);
                 f.plugin.checkCurrentStatus();
                 return Promise.resolve();
@@ -1754,7 +1788,9 @@ test("returning from AFK ignores delayed Idle after Discord has already shown On
         assert.equal(f.plugin.desiredStatus, "online");
         assert.equal(f.plugin.lastObservedStatus, "online", "an ignored observation is not accepted as current");
         assert.equal(f.requests.length, oldRequestCount, "the late echo doesn't upload the Idle profile");
-        assert.deepEqual(nativeWrites, ["idle", "online"], "Discord's own status settings follow both AFK transitions");
+        assert.deepEqual(nativeWrites, [
+            ["idle", undefined], ["idle", "idle text"], ["online", "idle text"], ["online", "online text"]
+        ], "Discord's presence and custom status follow both AFK transitions");
 
         await native.updateAsync("status", draft => { draft.status.value = "idle"; });
         await settle();
