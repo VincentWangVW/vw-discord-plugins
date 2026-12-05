@@ -10,6 +10,7 @@ function fixture(t, patch) {
     const messages = new Map();
     const calls = [];
     const listeners = new Map();
+    const saved = new Map();
     let currentUser = { id: userId };
     const http = {
         get() {},
@@ -19,7 +20,7 @@ function fixture(t, patch) {
         }
     };
     global.BdApi = {
-        Data: { load: () => true, save() {} },
+        Data: { load: (_plugin, key) => saved.get(key), save: (_plugin, key, value) => saved.set(key, value) },
         Webpack: {
             getStore: name => name === "UserStore" ? { getCurrentUser: () => currentUser }
                 : { getMessage: (_channelId, id) => messages.get(id) },
@@ -42,6 +43,18 @@ function fixture(t, patch) {
     };
     return { plugin, listeners, calls, messages, send, logOut: () => { currentUser = null; } };
 }
+
+test("adds edited tags by default and preserves an explicit opt-out across reloads", t => {
+    const f = fixture(t);
+    assert.equal(f.plugin.enabled, true);
+    f.plugin.setEnabled(false);
+    f.plugin.stop();
+    f.plugin.start();
+    assert.equal(f.plugin.enabled, false);
+    f.send(101);
+    t.mock.timers.tick(0);
+    assert.equal(f.calls.length, 0);
+});
 
 test("a confirmed own message is invisibly edited once on the next event-loop turn", t => {
     const f = fixture(t);

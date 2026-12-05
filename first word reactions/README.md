@@ -4,7 +4,7 @@ Spells the first word of incoming text messages with emoji reactions. For exampl
 
 Open **Letter emoji bank** in settings to see the lookalikes used for repeats. An elongated **hellllllllooo** uses each available L once, skips the extra Ls, and continues with the Os.
 
-Copy `FirstWordReactions.plugin.js` into the BetterDiscord plugins folder and enable the plugin. Use the 🔤 button in the message composer to turn reactions on and off. The feature starts off and can also be controlled in plugin settings.
+Copy `FirstWordReactions.plugin.js` into the BetterDiscord plugins folder and enable the plugin. By default, reactions are on for the open DM and the server you’re viewing. Use the 🔤 button in the message composer or the switch in plugin settings to turn reactions on and off.
 
 - **Direct messages** can be off, limited to the open DM, or enabled for all incoming DMs. Group DMs follow the same setting.
 - **React in the currently open server** covers new messages in the server you are viewing. Switching to a different server or DM immediately changes the scope.

@@ -77,9 +77,21 @@ test("spells as many repeated letters as the bank allows and continues with late
     assert.deepEqual(plugin.spell("a".repeat(200) + "z"), ["🇦", "🅰️", "🔺", "🇿"]);
 });
 
+test("defaults to reacting in the open DM and current server and preserves saved choices", t => {
+    const f = fixture(t);
+    assert.deepEqual(f.plugin.settings, { enabled: true, dmScope: "open", activeServer: true });
+    f.plugin.stop();
+    f.saved.set("settings", { enabled: false, dmScope: "off", activeServer: false });
+    f.plugin.start();
+    assert.deepEqual(f.plugin.settings, { enabled: false, dmScope: "off", activeServer: false });
+    f.plugin.stop();
+    f.saved.set("settings", { dmScope: "all", activeServer: false });
+    f.plugin.start();
+    assert.deepEqual(f.plugin.settings, { enabled: true, dmScope: "all", activeServer: false });
+});
+
 test("the three DM modes and active-server selection have independent scopes", t => {
     const f = fixture(t);
-    assert.equal(f.plugin.settings.enabled, false);
     assert(f.plugin.isInScope(DM));
     assert.equal(f.plugin.isInScope(GROUP), false);
     f.plugin.configure({ dmScope: "all", activeServer: true });
@@ -98,6 +110,7 @@ test("the three DM modes and active-server selection have independent scopes", t
 
 test("sends the letters in order, ignores self and bot messages, and skips duplicate traffic", async t => {
     const f = fixture(t);
+    f.plugin.configure({ enabled: false });
     await f.send();
     assert.equal(f.calls.length, 0);
     f.plugin.configure({ enabled: true });

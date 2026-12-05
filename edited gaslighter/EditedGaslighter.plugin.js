@@ -6,6 +6,7 @@
  */
 
 const PLUGIN = "EditedGaslighter";
+const DEFAULT_ENABLED = true;
 const MARK = "\u200B";
 const CACHE_RECHECK_MS = 25;
 const MAX_CACHE_WAIT_MS = 250;
@@ -14,7 +15,7 @@ const SNOWFLAKE = /^\d{16,22}$/;
 
 module.exports = class EditedGaslighter {
     constructor() {
-        this.enabled = false;
+        this.enabled = DEFAULT_ENABLED;
         this.running = false;
         this.pending = new Map();
         this.seen = new Set();
@@ -27,7 +28,8 @@ module.exports = class EditedGaslighter {
 
     start() {
         const { Webpack, Data } = BdApi;
-        this.enabled = Data.load(PLUGIN, "enabled") === true;
+        const saved = Data.load(PLUGIN, "enabled");
+        this.enabled = typeof saved === "boolean" ? saved : DEFAULT_ENABLED;
         this.users = Webpack.getStore("UserStore");
         this.messages = Webpack.getStore("MessageStore");
         this.dispatcher = Webpack.getByKeys("subscribe", "unsubscribe", "dispatch", { searchExports: true });

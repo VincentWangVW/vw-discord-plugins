@@ -7,6 +7,7 @@
 
 const PLUGIN = "FirstWordReactions";
 const DM_SCOPES = ["off", "open", "all"];
+const DEFAULT_SETTINGS = { enabled: true, dmScope: "open", activeServer: true };
 const SNOWFLAKE = /^\d{16,22}$/;
 const LETTER_LOOKALIKES = {
     a: ["🅰️", "🔺"], b: ["🅱️", "8️⃣"], c: ["©️", "🌙"], d: ["🌗"],
@@ -28,7 +29,7 @@ function baseEmoji(character) {
 
 module.exports = class FirstWordReactions {
     constructor() {
-        this.settings = { enabled: false, dmScope: "open", activeServer: false };
+        this.settings = { ...DEFAULT_SETTINGS };
         this.running = false;
         this.busy = false;
         this.revision = 0;
@@ -50,9 +51,9 @@ module.exports = class FirstWordReactions {
         const { Data, Webpack } = BdApi;
         const saved = Data.load(PLUGIN, "settings");
         this.settings = {
-            enabled: saved?.enabled === true,
-            dmScope: DM_SCOPES.includes(saved?.dmScope) ? saved.dmScope : "open",
-            activeServer: saved?.activeServer === true
+            enabled: typeof saved?.enabled === "boolean" ? saved.enabled : DEFAULT_SETTINGS.enabled,
+            dmScope: DM_SCOPES.includes(saved?.dmScope) ? saved.dmScope : DEFAULT_SETTINGS.dmScope,
+            activeServer: typeof saved?.activeServer === "boolean" ? saved.activeServer : DEFAULT_SETTINGS.activeServer
         };
         this.users = Webpack.getStore("UserStore");
         this.channels = Webpack.getStore("ChannelStore");
