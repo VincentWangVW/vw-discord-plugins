@@ -2,13 +2,14 @@
  * @name NameChangeTime
  * @author vw
  * @description Puts the current date and time in your Discord display name, updated every minute.
- * @version 3.0.0
+ * @version 3.1.0
  */
 
 module.exports = class NameChangeTime {
     constructor() {
         this.pluginName = "NameChangeTime";
-        this.settings = { enabled: false };
+        this.settings = { enabled: false, timeZone: "" };
+        this.clockFormatter = null;
         this.state = this.emptyState();
         this.legacyConfig = false;
 
@@ -96,7 +97,8 @@ module.exports = class NameChangeTime {
             || Object.prototype.hasOwnProperty.call(saved, "use24Hour")
             || Object.prototype.hasOwnProperty.call(saved, "realSyncRate");
         this.settings = {
-            enabled: typeof saved.enabled === "boolean" ? saved.enabled : false
+            enabled: saved.enabled === true,
+            timeZone: this.resolveTimeZone(saved.timeZone) ?? ""
         };
     }
 
@@ -156,8 +158,10 @@ module.exports = class NameChangeTime {
         }
     }
 
-    clearState() {
+    clearState(preserveCooldown = false) {
+        const { userId, cooldownUntil } = this.state;
         this.state = this.emptyState();
+        if (preserveCooldown && cooldownUntil > Date.now()) Object.assign(this.state, { userId, cooldownUntil });
         this.clearRestoreTimer();
         this.saveState();
     }
@@ -185,7 +189,8 @@ module.exports = class NameChangeTime {
     installCloseGuard() {
         if (this.stopped) return;
         if (!this.closeGuardUnpatch && typeof DiscordNative !== "undefined"
-            && DiscordNative?.window && typeof DiscordNative.window.close === "function"
+            && DiscordNative?.window && Object.getOwnPropertyDescriptor(DiscordNative.window, "close")?.writable
+            && typeof DiscordNative.window.close === "function"
             && BdApi?.Patcher?.instead) {
             try {
                 this.closeGuardUnpatch = BdApi.Patcher.instead(this.pluginName, DiscordNative.window, "close",
@@ -298,7 +303,7 @@ module.exports = class NameChangeTime {
 
     isGeneratedName(name) {
         return typeof name === "string" && (
-            /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}$/.test(name)
+            /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}(?: [A-Z][A-Z0-9:+-]{0,13})?$/i.test(name)
             || /^\d{1,2}:\d{2}:\d{2}(?:\s?[AP]M)?$/i.test(name)
         );
     }
@@ -332,7 +337,6 @@ module.exports = class NameChangeTime {
             this.state.originalName = current;
             this.state.lastAppliedName = current;
             this.state.dirty = false;
-            this.state.cooldownUntil = 0;
             this.saveState();
             return;
         }
@@ -408,13 +412,28 @@ module.exports = class NameChangeTime {
     /* -------------------------------------------------------------
      * The date name and the minute timer
      * ------------------------------------------------------------- */
+    resolveTimeZone(value) {
+        const timeZone = typeof value === "string" ? value.trim() : "";
+        if (!timeZone) return "";
+        try {
+            return new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone;
+        } catch {
+            return null;
+        }
+    }
+
     formatDateName(date = new Date()) {
-        const month = String(date.getMonth() + 1).padStart(2, "0");
-        const day = String(date.getDate()).padStart(2, "0");
-        const year = date.getFullYear();
-        const hours = String(date.getHours()).padStart(2, "0");
-        const minutes = String(date.getMinutes()).padStart(2, "0");
-        return `${month}/${day}/${year} ${hours}:${minutes}`;
+        const timeZone = this.settings.timeZone || new Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (this.clockFormatter?.resolvedOptions().timeZone !== timeZone) {
+            this.clockFormatter = new Intl.DateTimeFormat("en-US", {
+                timeZone, month: "2-digit", day: "2-digit", year: "numeric",
+                hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short"
+            });
+        }
+        const { month, day, year, hour, minute, timeZoneName } = Object.fromEntries(
+            this.clockFormatter.formatToParts(date).map(({ type, value }) => [type, value])
+        );
+        return `${month}/${day}/${year} ${hour}:${minute} ${timeZoneName}`;
     }
 
     startClock() {
@@ -432,7 +451,7 @@ module.exports = class NameChangeTime {
         this.clearClockTimer();
         if (this.stopped || !this.settings.enabled) return;
 
-        const delay = 60000 - (Date.now() % 60000) + 250;
+        const delay = Math.min(86400000, this.getNextUpdateMs());
         this.clockTimer = setTimeout(() => {
             this.clockTimer = null;
             try {
@@ -442,6 +461,7 @@ module.exports = class NameChangeTime {
             }
             this.scheduleNextMinute();
         }, Math.max(250, delay));
+        this.clockTimer?.unref?.();
     }
 
     applyDateName() {
@@ -474,12 +494,12 @@ module.exports = class NameChangeTime {
         const promise = (async () => {
             try {
                 const result = await this.updateName(name);
-                if (generation !== this.generation || this.stopped) return false;
+                if (generation !== this.generation || this.getCurrentUser()?.id !== this.state.userId) return false;
                 this.onClockApplied(result, name);
                 return true;
             } catch (error) {
-                if (generation !== this.generation || this.stopped) return false;
-                this.handleError(error, "clock");
+                if (generation !== this.generation || this.getCurrentUser()?.id !== this.state.userId) return false;
+                this.handleError(error, "clock", { silent: this.stopped });
                 return false;
             }
         })();
@@ -553,8 +573,10 @@ module.exports = class NameChangeTime {
 
             const originalName = this.normalizeName(this.state.originalName);
             const lastApplied = this.normalizeName(this.state.lastAppliedName);
-            if (this.normalizeName(user.globalName) === originalName && lastApplied === originalName) {
-                this.clearState();
+            const currentName = this.normalizeName(user.globalName);
+            if (currentName !== lastApplied && !this.isGeneratedName(currentName)
+                || currentName === originalName && lastApplied === originalName) {
+                this.clearState(true);
                 return true;
             }
 
@@ -594,6 +616,7 @@ module.exports = class NameChangeTime {
             this.restoreTimer = null;
             if (this.state.dirty && !this.stopped) void this.restoreName();
         }, delay);
+        this.restoreTimer?.unref?.();
     }
 
     clearTimer(field) {
@@ -616,6 +639,8 @@ module.exports = class NameChangeTime {
     async updateName(name, timeoutMs = 15000) {
         const http = this.http || this.getDiscordHTTP();
         if (!http) throw new Error("Discord HTTP module unavailable.");
+        const userId = this.getCurrentUser()?.id;
+        if (!userId || userId !== this.state.userId) throw new Error("Discord account changed.");
 
         let response;
         try {
@@ -632,12 +657,13 @@ module.exports = class NameChangeTime {
 
         const body = this.parseResponseBody(response?.body ?? response?.text);
         const status = Number(response?.status);
-        if (response?.ok === false || (Number.isFinite(status) && status >= 400) || !body || body.id == null) {
+        if (response?.ok === false || (Number.isFinite(status) && status >= 400)
+            || body?.id !== userId || !Object.hasOwn(body, "global_name")
+            || this.getCurrentUser()?.id !== userId) {
             const error = new Error(body?.message || "Discord did not return the updated user.");
             error.status = Number.isFinite(status) ? status : 0;
             error.body = body;
             error.headers = response?.headers;
-            error.retryAfter = Number(body?.retry_after ?? body?.retryAfter) || 0;
             throw error;
         }
 
@@ -649,16 +675,17 @@ module.exports = class NameChangeTime {
         const budgetLimit = info.fieldRateLimit && info.status !== 429;
         const clientRejection = info.captchaRequired
             || (info.status >= 400 && info.status < 500 && info.status !== 429 && !info.fieldRateLimit);
-        const retry = (budgetLimit || clientRejection) ? 3600 : info.retryAfter > 0 ? info.retryAfter : 60;
-        const waitMs = Math.min(retry * 1000, 86400000);
+        const retry = info.retryAfter || ((budgetLimit || clientRejection) ? 3600 : 60);
+        const waitMs = Math.ceil(retry * 1000);
 
         this.state.cooldownUntil = Math.max(this.state.cooldownUntil, Date.now() + waitMs);
         this.saveState();
+        if (source === "clock") this.scheduleNextMinute();
 
         console.warn(`[${this.pluginName}] ${source} failed ${JSON.stringify({
             status: info.status,
             retryAfter: retry,
-            message: info.message
+            verificationRequired: info.captchaRequired
         })}`);
 
         if (source === "restore") {
@@ -722,14 +749,10 @@ module.exports = class NameChangeTime {
 
         const headers = error?.headers ?? error?.response?.headers;
         const status = Number(error?.status ?? error?.response?.status ?? body.status ?? 0);
-        const retryValue = error?.retryAfter
-            ?? error?.retry_after
-            ?? error?.response?.retryAfter
-            ?? error?.response?.retry_after
-            ?? body.retry_after
-            ?? body.retryAfter
-            ?? this.readHeader(headers, "retry-after");
-        const retryAfter = Number(retryValue);
+        const retryAfter = [
+            body.retry_after, body.retryAfter, error?.retryAfter, error?.retry_after,
+            error?.response?.retryAfter, error?.response?.retry_after, this.readHeader(headers, "retry-after")
+        ].map(Number).find(value => Number.isFinite(value) && value > 0) || 0;
         let errorsText = "";
         try {
             errorsText = JSON.stringify(body.errors || {});
@@ -779,8 +802,8 @@ module.exports = class NameChangeTime {
     }
 
     getNextUpdateMs() {
-        const left = 60000 - (Date.now() % 60000);
-        return left <= 0 ? 60000 : left;
+        const now = Date.now();
+        return Math.max(60000 - (now % 60000) + 250, this.state.cooldownUntil - now);
     }
 
     getStatus() {
@@ -962,7 +985,7 @@ module.exports = class NameChangeTime {
 
             <div class="nct-card nct-hero">
                 <div class="nct-kicker">Date in display name</div>
-                <div class="nct-preview">00/00/0000 00:00</div>
+                <div class="nct-preview"></div>
                 <div class="nct-sub">Updates automatically every minute</div>
             </div>
 
@@ -977,6 +1000,14 @@ module.exports = class NameChangeTime {
                         <span class="nct-switch-track"></span>
                     </label>
                 </div>
+                <form class="nct-timezone" style="margin-top:14px;">
+                    <label for="nct-zone">Time zone</label>
+                    <div style="display:flex; gap:8px; margin-top:4px;">
+                        <input type="text" id="nct-zone" placeholder="Use computer time zone" style="flex:1; min-width:0; padding:6px 8px; color:inherit; background:var(--background-primary, #202225); border:1px solid var(--background-modifier-accent, #3f4147); border-radius:4px;">
+                        <button type="submit" style="padding:6px 12px; border-radius:4px; background:var(--brand-500, #5865f2); color:white;">Apply</button>
+                    </div>
+                    <div class="nct-desc">Enter a time zone like America/Los_Angeles or leave it blank to follow your computer.</div>
+                </form>
                 <div class="nct-status">
                     <span class="nct-dot"></span>
                     <span class="nct-status-text"></span>
@@ -994,6 +1025,8 @@ module.exports = class NameChangeTime {
         const statusText = panel.querySelector(".nct-status-text");
         const statusDot = panel.querySelector(".nct-dot");
         const lastUpdate = panel.querySelector(".nct-last");
+        const zoneInput = panel.querySelector("#nct-zone");
+        zoneInput.value = this.settings.timeZone;
 
         const render = () => {
             const status = this.getStatus();
@@ -1019,6 +1052,22 @@ module.exports = class NameChangeTime {
                 this.clearClockTimer();
                 void this.restoreName();
             }
+            render();
+        });
+
+        zoneInput.addEventListener("input", () => zoneInput.setCustomValidity(""));
+        panel.querySelector(".nct-timezone").addEventListener("submit", event => {
+            event.preventDefault();
+            const timeZone = this.resolveTimeZone(zoneInput.value);
+            if (timeZone === null) {
+                zoneInput.setCustomValidity("Enter a valid time zone such as America/Toronto.");
+                zoneInput.reportValidity();
+                return;
+            }
+            zoneInput.value = timeZone;
+            this.settings.timeZone = timeZone;
+            this.saveSettings();
+            this.startClock();
             render();
         });
 

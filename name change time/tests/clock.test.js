@@ -60,12 +60,21 @@ function fixture({ initialName = "Vincent", userId = "user-1", patch } = {}) {
     };
 }
 
-test("formatDateName formats local MM/DD/YYYY HH:MM with zero-padding", () => {
+test("formatDateName follows the computer's time zone by default", () => {
     const plugin = new Plugin();
     const sample = new Date(2026, 0, 5, 7, 9, 30);
-    assert.equal(plugin.formatDateName(sample), "01/05/2026 07:09");
+    assert.match(plugin.formatDateName(sample), /^01\/05\/2026 07:09 \S+$/);
     const late = new Date(2026, 11, 24, 23, 59, 0);
-    assert.equal(plugin.formatDateName(late), "12/24/2026 23:59");
+    assert.match(plugin.formatDateName(late), /^12\/24\/2026 23:59 \S+$/);
+});
+
+test("an explicit zone handles daylight savings and the local date boundary", () => {
+    const plugin = new Plugin();
+    plugin.settings.timeZone = plugin.resolveTimeZone("America/Los_Angeles");
+    assert.equal(plugin.formatDateName(new Date("2026-01-06T03:09:00Z")), "01/05/2026 19:09 PST");
+    assert.equal(plugin.formatDateName(new Date("2026-07-05T07:00:00Z")), "07/05/2026 00:00 PDT");
+    assert.equal(plugin.resolveTimeZone("Fake/Planet"), null);
+    assert.equal(plugin.resolveTimeZone(" "), "");
 });
 
 test("captureOriginalName saves original name, normalizes empty strings, and preserves it while dirty", () => {
@@ -215,6 +224,36 @@ test("stop never leaks restore retry timers when restore hits a rate limit", asy
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.plugin.restoreTimer, null);
     assert.equal(f.plugin.state.dirty, true);
+});
+
+test("a header-only wait is honored after a resolved 429 and a clock restart", async () => {
+    const f = fixture({ patch: () => ({ status: 429, ok: false, headers: { "Retry-After": "90000" } }) });
+    f.plugin.stopped = false;
+    f.plugin.settings.enabled = true;
+    f.plugin.captureOriginalName();
+    assert.equal(await f.plugin.pushDateName("12/04/2026 17:35 EST"), false);
+    const deadline = f.plugin.state.cooldownUntil;
+    assert(deadline >= Date.now() + 89_999_000);
+    f.plugin.clearClockTimer();
+
+    const restarted = new Plugin();
+    restarted.userStore = f.plugin.userStore;
+    restarted.loadState();
+    restarted.captureOriginalName();
+    assert.equal(restarted.state.cooldownUntil, deadline);
+});
+
+test("restoring preserves a manually chosen name and rejects mismatched response users", async () => {
+    const f = fixture({ patch: req => ({ status: 200, body: { id: "other", global_name: req.body.global_name } }) });
+    f.plugin.stopped = false;
+    f.plugin.captureOriginalName();
+    await assert.rejects(f.plugin.updateName("Other"), /updated user/);
+    f.plugin.state.dirty = true;
+    f.plugin.state.lastAppliedName = "12/04/2026 17:35 EST";
+    f.user.globalName = "A new name";
+    assert.equal(await f.plugin.restoreName(), true);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.user.globalName, "A new name");
 });
 
 test("closing the app restores dirty display name before closing and skips when clean", async () => {

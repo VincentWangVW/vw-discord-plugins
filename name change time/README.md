@@ -3,10 +3,10 @@
 A BetterDiscord plugin that puts the date and time in your **real Discord display name**:
 
 ```text
-10/23/2026 23:25
+10/23/2026 23:25 EDT
 ```
 
-The format is fixed to `MM/DD/YYYY HH:MM`, using local time and a 24-hour clock. The plugin updates at every minute boundary.
+The format is `MM/DD/YYYY HH:MM TIMEZONE` with a 24-hour clock. The plugin defaults to your computer’s time zone. Enter a zone such as `America/Los_Angeles` to display its local time and daylight-saving abbreviation. Some zones are shown as a GMT offset.
 
 ## Install
 
@@ -24,10 +24,8 @@ On macOS, the plugins folder is usually:
 
 ## Use
 
-There is one switch.
-
-- **On** — saves your current Discord display name, then updates it to the current date and time every minute.
-- **Off** — restores the display name that was saved when you turned it on.
+- Turn **Show date in your name** on to save your current display name and start the clock.
+- Turn it off to restore the saved display name. A name you set yourself in the meantime is kept.
 
 The settings panel also shows a live preview, the next update time, and the last date name Discord accepted.
 
@@ -35,7 +33,7 @@ The plugin only changes your real Discord profile. There is no local-only mode, 
 
 ## Discord limits
 
-Discord does not publish a numeric limit for display-name changes. The plugin tries once per minute, but Discord may pause profile changes if its internal limit is reached. When that happens, the plugin waits for the cooldown and retries automatically instead of hammering the endpoint.
+Discord describes display names as changeable minute to minute. Its public guidance gives no fixed profile-write quota. The clock attempts one update per minute and honors the exact retry deadline Discord returns, including after a restart. If a name limit arrives without a retry time, the clock waits an hour before trying again. It formats the current minute when it resumes. [Discord display names](https://support.discord.com/hc/en-us/articles/12620128861463-New-Usernames-Display-Names) · [Discord rate limits](https://docs.discord.com/developers/topics/rate-limits)
 
 A server nickname still takes priority over your global display name in that server.
 
